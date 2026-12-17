@@ -106,7 +106,10 @@ export function runColorCardAnalysisPipeline(
           };
         });
 
-        const localWaste = detectEdgeWasteRegions(input.imageData, bg);
+        // When VLM succeeded, trust its semantic text filtering and only merge non-overlapping border banners
+        const localWaste = detectEdgeWasteRegions(input.imageData, bg).filter(
+          (lw) => lw.kind === 'border',
+        );
         const mergedIgnored: IgnoredRegion[] = [...vlmIgnored];
         for (const lw of localWaste) {
           if (!mergedIgnored.some((ig) => rectsOverlapHeavily(ig.region, lw.region))) {

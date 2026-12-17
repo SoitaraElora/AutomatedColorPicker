@@ -95,19 +95,23 @@ export function buildGradientLut(
 /**
  * Build a CSS linear-gradient string that visually matches our OKLab or sRGB LUT
  * by sampling 16 stops along the LUT.
+ * Supports both Procreate ('light-left': 100%->0%) and Photoshop ('dark-left': 0%->100%) bar directions.
  */
 export function gradientConfigToCss(
   stops: readonly GradientStop[],
   interpolation: GradientInterpolation,
+  direction: 'light-left' | 'dark-left' = 'dark-left',
 ): string {
   const lut = buildGradientLut(stops, interpolation);
   const samples: string[] = [];
   const steps = 16;
   for (let i = 0; i <= steps; i++) {
-    const idx = Math.round((i / steps) * 255);
+    const ratio = i / steps;
+    const lutRatio = direction === 'light-left' ? 1 - ratio : ratio;
+    const idx = Math.round(lutRatio * 255);
     const o = idx * 4;
     const hex = rgbToHex(lut[o], lut[o + 1], lut[o + 2]);
-    const pct = ((i / steps) * 100).toFixed(1);
+    const pct = (ratio * 100).toFixed(1);
     samples.push(`${hex} ${pct}%`);
   }
   return `linear-gradient(90deg, ${samples.join(', ')})`;

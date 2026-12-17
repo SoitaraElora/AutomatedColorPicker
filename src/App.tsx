@@ -20,6 +20,7 @@ import type {
   ColorCardImage,
   ColorPart,
   GradientMapConfig,
+  GradientRampDirection,
   IgnoredRegion,
   MissingColorCluster,
   NormalizedPoint,
@@ -31,7 +32,12 @@ import {
   generateDemoColorCardBlob,
   generateDemoPsdBuffer,
 } from './demo/demoGenerator.ts';
-import { loadVisionConfig, saveVisionConfig } from './state/settingsStorage.ts';
+import {
+  loadRampDirection,
+  loadVisionConfig,
+  saveRampDirection,
+  saveVisionConfig,
+} from './state/settingsStorage.ts';
 import { AiSettingsModal } from './ui/components/AiSettingsModal.tsx';
 import {
   ColorCardPanel,
@@ -55,6 +61,9 @@ export function App() {
   const [colorCard, setColorCard] = useState<ColorCardImage | null>(null);
   const [visionConfig, setVisionConfig] = useState<VisionProviderConfig>(() =>
     loadVisionConfig(),
+  );
+  const [rampDirection, setRampDirection] = useState<GradientRampDirection>(() =>
+    loadRampDirection(),
   );
 
   // Analysis & Palette state
@@ -627,6 +636,7 @@ export function App() {
             selectedPartId={selectedPartId}
             highlightedMissingId={highlightedMissingId}
             hasActiveStopToFill={Boolean(selectedLayerId && activeStopId && gradientMaps[selectedLayerId])}
+            rampDirection={rampDirection}
             onChangeGlobalNotes={setGlobalNotes}
             onSelectPart={(partId) => {
               setSelectedPartId(partId);
@@ -679,6 +689,17 @@ export function App() {
           visibilityOverrides={visibilityOverrides}
           activeStopId={activeStopId}
           isPickingStopColor={eyedropperIntent.mode === 'pick-gradient-stop'}
+          rampDirection={rampDirection}
+          onToggleRampDirection={() => {
+            const next = rampDirection === 'light-left' ? 'dark-left' : 'light-left';
+            setRampDirection(next);
+            saveRampDirection(next);
+            pushToast(
+              next === 'light-left'
+                ? '已切换为 Procreate 习惯：亮部在左 → 暗部在右'
+                : '已切换为 PS 习惯：暗部在左 → 亮部在右',
+            );
+          }}
           onSelectLayer={setSelectedLayerId}
           onToggleLayerVisibility={(layerId, nextVis) =>
             setVisibilityOverrides((prev) => ({ ...prev, [layerId]: nextVis }))

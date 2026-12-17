@@ -17,6 +17,7 @@ import {
   CATEGORY_METADATA,
   PART_CATEGORIES,
   type ColorPart,
+  type GradientRampDirection,
   type IgnoredRegion,
   type MissingColorCluster,
   type PartCategory,
@@ -32,6 +33,7 @@ interface PalettePanelProps {
   readonly selectedPartId: string | null;
   readonly highlightedMissingId: string | null;
   readonly hasActiveStopToFill: boolean;
+  readonly rampDirection: GradientRampDirection;
   readonly onChangeGlobalNotes: (notes: string) => void;
   readonly onSelectPart: (partId: string) => void;
   readonly onUpdatePart: (partId: string, patch: Partial<ColorPart>) => void;
@@ -55,6 +57,7 @@ export function PalettePanel({
   selectedPartId,
   highlightedMissingId,
   hasActiveStopToFill,
+  rampDirection,
   onChangeGlobalNotes,
   onSelectPart,
   onUpdatePart,
@@ -291,9 +294,12 @@ export function PalettePanel({
                         </button>
                       </div>
 
-                      {/* Extracted Exact Color Ramp Swatches (Dark -> Base -> Light) */}
+                      {/* Extracted Exact Color Ramp Swatches aligned with rampDirection */}
                       <div className="swatch-row">
-                        {part.colors.map((c, idx) => (
+                        {(rampDirection === 'light-left'
+                          ? [...part.colors.map((c, idx) => ({ c, idx }))].reverse()
+                          : part.colors.map((c, idx) => ({ c, idx }))
+                        ).map(({ c, idx }) => (
                           <button
                             key={`${c.hex}_${idx}`}
                             type="button"

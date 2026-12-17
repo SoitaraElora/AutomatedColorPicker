@@ -121,6 +121,12 @@ export interface IgnoredRegion {
 export type GradientInterpolation = 'oklab' | 'srgb';
 export type GrayscaleMode = 'luma709' | 'oklabL' | 'desaturate';
 export type GradientPresetStyle = 'natural' | 'cel' | 'deep' | 'exact';
+/**
+ * Visual editing orientation of the Gradient Map ramp bar:
+ * - 'light-left': Procreate convention (Highlight 100% on left -> Shadow 0% on right)
+ * - 'dark-left': Photoshop/CSP convention (Shadow 0% on left -> Highlight 100% on right)
+ */
+export type GradientRampDirection = 'light-left' | 'dark-left';
 
 export interface GradientStop {
   readonly id: string;

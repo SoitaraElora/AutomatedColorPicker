@@ -23,6 +23,7 @@ import type {
   GradientInterpolation,
   GradientMapConfig,
   GradientPresetStyle,
+  GradientRampDirection,
   GradientStop,
   GrayscaleMode,
   PsdDocumentModel,
@@ -36,6 +37,8 @@ interface LayerGradientPanelProps {
   readonly visibilityOverrides: Record<string, boolean>;
   readonly activeStopId: string | null;
   readonly isPickingStopColor: boolean;
+  readonly rampDirection: GradientRampDirection;
+  readonly onToggleRampDirection: () => void;
   readonly onSelectLayer: (layerId: string) => void;
   readonly onToggleLayerVisibility: (layerId: string, nextVisible: boolean) => void;
   readonly onUpdateGradientMap: (layerId: string, next: GradientMapConfig | null) => void;
@@ -58,6 +61,8 @@ export function LayerGradientPanel({
   visibilityOverrides,
   activeStopId,
   isPickingStopColor,
+  rampDirection,
+  onToggleRampDirection,
   onSelectLayer,
   onToggleLayerVisibility,
   onUpdateGradientMap,
@@ -66,6 +71,7 @@ export function LayerGradientPanel({
 }: LayerGradientPanelProps) {
   const rampBarRef = useRef<HTMLDivElement>(null);
   const [hexEdit, setHexEdit] = useState<{ readonly stopId: string; readonly value: string } | null>(null);
+  const isLightLeft = rampDirection === 'light-left';
 
   const selectedLayer = doc?.layers.find((l) => l.id === selectedLayerId) ?? null;
   const activeConfig =
@@ -102,6 +108,15 @@ export function LayerGradientPanel({
     onUpdateGradientMap(selectedLayer.id, updater(base));
   };
 
+  const clientXToLuminancePos = (clientX: number, rect: DOMRect): number => {
+    const raw = clamp01((clientX - rect.left) / rect.width);
+    return isLightLeft ? clamp01(1 - raw) : raw;
+  };
+
+  const luminancePosToVisualPct = (pos: number): number => {
+    return (isLightLeft ? 1 - pos : pos) * 100;
+  };
+
   const handleStopDrag = (stop: GradientStop, e: ReactPointerEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     onSetActiveStopId(stop.id);
@@ -112,7 +127,7 @@ export function LayerGradientPanel({
     const rect = bar.getBoundingClientRect();
 
     const moveTo = (clientX: number) => {
-      const pos = clamp01((clientX - rect.left) / rect.width);
+      const pos = clientXToLuminancePos(clientX, rect);
       updateCurrentMap((prev) => ({
         ...prev,
         stops: sortStops(
@@ -134,7 +149,7 @@ export function LayerGradientPanel({
     const bar = rampBarRef.current;
     if (!bar || !selectedLayer || selectedLayer.isGroup) return;
     const rect = bar.getBoundingClientRect();
-    const pos = clamp01((e.clientX - rect.left) / rect.width);
+    const pos = clientXToLuminancePos(e.clientX, rect);
     const newId = createStopId();
     const seedHex = activeStop?.hex ?? '#B86A78';
     updateCurrentMap((prev) => ({
@@ -231,7 +246,7 @@ export function LayerGradientPanel({
                   <span
                     className="layer-grad-bar-mini"
                     style={{
-                      background: gradientConfigToCss(gm.stops, gm.interpolation),
+                      background: gradientConfigToCss(gm.stops, gm.interpolation, rampDirection),
                     }}
                     title="已启用渐变映射"
                   />
@@ -244,9 +259,19 @@ export function LayerGradientPanel({
 
       {/* Gradient Map Editor for Selected Layer */}
       <div className="gradient-editor-panel">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
           <div className="pane-title">
-            <span>渐变映射 (Gradient Map)</span>
+            <span>渐变映射</span>
+            <button
+              id="btn-toggle-ramp-direction"
+              type="button"
+              className="btn btn-sm btn-surface"
+              style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+              onClick={onToggleRampDirection}
+              title="切换渐变条亮暗方向（仅改变编辑界面方向，不改变画面最终色效）"
+            >
+              {isLightLeft ? '亮左·暗右 (Procreate)' : '暗左·亮右 (PS)'}
+            </button>
           </div>
           {selectedLayer && !selectedLayer.isGroup && activeConfig && (
             <div style={{ display: 'flex', gap: 4 }}>
@@ -341,9 +366,9 @@ export function LayerGradientPanel({
                       marginBottom: 4,
                     }}
                   >
-                    <span>暗部 0%</span>
+                    <span>{isLightLeft ? '亮部 100%' : '暗部 0%'}</span>
                     <span>点色带添加节点 · 拖动调分布</span>
-                    <span>亮部 100%</span>
+                    <span>{isLightLeft ? '暗部 0%' : '亮部 100%'}</span>
                   </div>
                   <div className="grad-ramp-track-wrap">
                     <div
@@ -353,6 +378,7 @@ export function LayerGradientPanel({
                         background: gradientConfigToCss(
                           sortedStops,
                           activeConfig.interpolation,
+                          rampDirection,
                         ),
                       }}
                       onPointerDown={handleRampBarClick}
@@ -363,12 +389,12 @@ export function LayerGradientPanel({
                         type="button"
                         className={`grad-stop-handle ${stop.id === activeStop?.id ? 'active' : ''}`}
                         style={{
-                          left: `${stop.position * 100}%`,
+                          left: `${luminancePosToVisualPct(stop.position)}%`,
                           backgroundColor: stop.hex,
                         }}
                         onPointerDown={(e) => handleStopDrag(stop, e)}
-                        title={`位置 ${Math.round(stop.position * 100)}% · ${stop.hex}`}
-                        aria-label={`渐变节点 ${Math.round(stop.position * 100)}%`}
+                        title={`明度 ${Math.round(stop.position * 100)}% · ${stop.hex}`}
+                        aria-label={`渐变节点 明度 ${Math.round(stop.position * 100)}%`}
                       />
                     ))}
                   </div>

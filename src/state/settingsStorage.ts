@@ -1,6 +1,11 @@
-import type { VisionProtocol, VisionProviderConfig } from '../core/types.ts';
+import type {
+  GradientRampDirection,
+  VisionProtocol,
+  VisionProviderConfig,
+} from '../core/types.ts';
 
 const STORAGE_KEY = 'chromamap_vlm_config_v1';
+const RAMP_DIR_STORAGE_KEY = 'chromamap_ramp_direction_v1';
 
 export interface VisionProviderPreset {
   readonly id: string;
@@ -17,11 +22,11 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
   {
     id: 'gemini-native',
     name: 'Google Gemini (原生)',
-    badge: '推荐 · 有免费额度',
+    badge: '推荐 · Ultra 赠金极省',
     protocol: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModel: 'gemini-2.5-flash',
-    hint: '适合直接填 Google AI Studio API Key，视觉识图快且极便宜。',
+    defaultModel: 'gemini-3.5-flash-lite',
+    hint: '默认 gemini-3.5-flash-lite（约3分/张且有免费额度）；追求极致识图可改填 gemini-4-hydrogen 或 gemini-3.8-flash。',
   },
   {
     id: 'qwen-dashscope',
@@ -56,7 +61,7 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
     badge: '多模型通用',
     protocol: 'openai-compatible',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'google/gemini-2.5-flash',
+    defaultModel: 'google/gemini-3.5-flash-lite',
     hint: '一个 Key 自由切换 Gemini / GPT-4o / Claude / Qwen-VL。',
   },
   {
@@ -65,7 +70,7 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
     badge: '零成本共享',
     protocol: 'openai-compatible',
     baseUrl: 'https://your-worker.your-subdomain.workers.dev/v1',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.5-flash-lite',
     hint: '部署仓库内附带的 cloudflare-worker/proxy.ts 后，朋友只需输入口令即可免填 API Key 使用。',
     needsPasscode: true,
   },
@@ -85,7 +90,7 @@ export const DEFAULT_VISION_CONFIG: VisionProviderConfig = {
   protocol: 'gemini',
   baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
   apiKey: '',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-3.5-flash-lite',
   proxyPasscode: '',
 };
 
@@ -114,5 +119,28 @@ export function saveVisionConfig(config: VisionProviderConfig): void {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   } catch {
     // Ignore storage quota / private browsing errors gracefully
+  }
+}
+
+/**
+ * Defaults to 'light-left' (Procreate convention: Highlight 100% on left -> Shadow 0% on right)
+ * for iPad Procreate artists, while allowing 1-tap toggle to Photoshop 'dark-left'.
+ */
+export function loadRampDirection(): GradientRampDirection {
+  if (typeof window === 'undefined') return 'light-left';
+  try {
+    const saved = window.localStorage.getItem(RAMP_DIR_STORAGE_KEY);
+    return saved === 'dark-left' ? 'dark-left' : 'light-left';
+  } catch {
+    return 'light-left';
+  }
+}
+
+export function saveRampDirection(direction: GradientRampDirection): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(RAMP_DIR_STORAGE_KEY, direction);
+  } catch {
+    // Ignore storage errors
   }
 }

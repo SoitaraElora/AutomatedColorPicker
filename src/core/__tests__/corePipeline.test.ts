@@ -23,6 +23,7 @@ import {
 import {
   applyGradientMapToPixels,
   buildGradientLut,
+  gradientConfigToCss,
   synthesizeGradientMapFromColors,
 } from '../color/gradient.ts';
 import {
@@ -112,6 +113,16 @@ describe('Gradient Map LUT & pixel baking', () => {
     expect(hexDistanceOkLab(rgbToHex(baked[4], baked[5], baked[6]), '#B84A5E')).toBeLessThan(0.08);
     // Transparent pixel stays strictly transparent
     expect(baked[11]).toBe(0);
+
+    // Procreate light-left puts bright highlight (#B84A5E) on left (0.0%) and dark shadow (#3C2323) on right (100.0%)
+    const procreateCss = gradientConfigToCss(gm.stops, 'oklab', 'light-left');
+    expect(procreateCss).toContain('#B84A5E 0.0%');
+    expect(procreateCss).toContain('#3C2323 100.0%');
+
+    // Photoshop dark-left puts dark shadow on left (0.0%) and bright highlight on right (100.0%)
+    const psCss = gradientConfigToCss(gm.stops, 'oklab', 'dark-left');
+    expect(psCss).toContain('#3C2323 0.0%');
+    expect(psCss).toContain('#B84A5E 100.0%');
   });
 });
 
