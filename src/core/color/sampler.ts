@@ -343,9 +343,28 @@ export function clusterLabSamples(
   });
 }
 
+export interface SampleRegionOptions {
+  readonly cardLayout?: 'chibi' | 'swatch-chart' | 'mixed';
+  /** Uniform decorative border / text ink colors reported by VLM (e.g. coral circle outlines) */
+  readonly wasteColorHexes?: readonly string[];
+}
+
+function parseHexToLabList(hexes: readonly string[] | undefined): OkLabColor[] {
+  if (!hexes || hexes.length === 0) return [];
+  const out: OkLabColor[] = [];
+  for (const raw of hexes) {
+    const trimmed = raw.trim();
+    if (!/^#?[0-9a-fA-F]{6}$/.test(trimmed)) continue;
+    const rgb = hexToRgb(trimmed);
+    out.push(rgbToOkLab(rgb.r, rgb.g, rgb.b));
+  }
+  return out;
+}
+
 /**
  * Extracts exact pixel colors from a VLM-provided region and sample points on the color card,
- * automatically ignoring background, ignored waste/text regions, and anti-aliased edge noise.
+ * automatically ignoring background, ignored waste/text regions, decorative swatch borders,
+ * and anti-aliased edge noise — while preserving intentional pure-white bordered swatches!
  */
 export function sampleColorsFromRegion(
   imageData: ImageData,
@@ -355,6 +374,7 @@ export function sampleColorsFromRegion(
   ignoredRegions: readonly IgnoredRegion[],
   aiFallbackHexes: readonly string[],
   maxColors = 4,
+  options?: SampleRegionOptions,
 ): SampledColor[] {
   const { width, height, data } = imageData;
   const x0 = Math.max(0, Math.floor(clamp01(region.x) * width));
@@ -362,27 +382,94 @@ export function sampleColorsFromRegion(
   const x1 = Math.min(width - 1, Math.ceil(clamp01(region.x + region.width) * width));
   const y1 = Math.min(height - 1, Math.ceil(clamp01(region.y + region.height) * height));
 
+  const aiLabs = parseHexToLabList(aiFallbackHexes);
+  const wasteLabs = parseHexToLabList(options?.wasteColorHexes);
+  const isSwatchChart = options?.cardLayout === 'swatch-chart';
+
+  const matchesAiExpectation = (lab: OkLabColor, threshold = 0.14): boolean =>
+    aiLabs.some((al) => okLabDistance(lab, al) < threshold);
+
+  const isDecorativeWaste = (lab: OkLabColor): boolean => {
+    let minWasteDist = Number.POSITIVE_INFINITY;
+    for (const wl of wasteLabs) {
+      const d = okLabDistance(lab, wl);
+      if (d < minWasteDist) minWasteDist = d;
+    }
+    if (minWasteDist >= 0.085) return false;
+    let minAiDist = Number.POSITIVE_INFINITY;
+    for (const al of aiLabs) {
+      const d = okLabDistance(lab, al);
+      if (d < minAiDist) minAiDist = d;
+    }
+    // Reject decorative border pixel unless an AI-expected color is literally closer than the border itself
+    return minWasteDist < minAiDist;
+  };
+
   const samples: LabSample[] = [];
+  const explicitPointSamples: LabSample[] = [];
 
   // 1. Always prioritize explicit sample points first (weighted 4x)
   for (const pt of samplePoints) {
     if (isPointInIgnoredRegions(pt.x, pt.y, ignoredRegions)) continue;
     const patch = samplePixelPatch(imageData, pt, 2);
-    if (isBackgroundPixel(patch.rgb.r, patch.rgb.g, patch.rgb.b, 255, bg, 0.06)) continue;
     const lab = rgbToOkLab(patch.rgb.r, patch.rgb.g, patch.rgb.b);
+    const isBg = isBackgroundPixel(patch.rgb.r, patch.rgb.g, patch.rgb.b, 255, bg, 0.06);
+
+    // Keep intentional pure-white / near-background swatches (e.g. white shirt circle on white paper!)
+    // when on a swatch-chart or when VLM aiColors confirms a matching light/white swatch.
+    if (isBg && !isSwatchChart && !matchesAiExpectation(lab, 0.14)) continue;
+    // Skip accidental sample point landing right on a decorative swatch circle border
+    if (isDecorativeWaste(lab)) continue;
+
+    const sampleItem: LabSample = {
+      r: patch.rgb.r,
+      g: patch.rgb.g,
+      b: patch.rgb.b,
+      lab,
+      nx: clamp01(pt.x),
+      ny: clamp01(pt.y),
+    };
+    explicitPointSamples.push(sampleItem);
     for (let rep = 0; rep < 4; rep++) {
-      samples.push({
-        r: patch.rgb.r,
-        g: patch.rgb.g,
-        b: patch.rgb.b,
-        lab,
-        nx: clamp01(pt.x),
-        ny: clamp01(pt.y),
-      });
+      samples.push(sampleItem);
+    }
+  }
+
+  // Fast, border-free exact path for labeled swatch charts:
+  // When VLM gives clean interior samplePoints for every circle/stripe, trust those exact PNG pixels
+  // directly so surrounding decorative circle outlines can NEVER contaminate the palette!
+  if (isSwatchChart && explicitPointSamples.length > 0) {
+    const deduped: LabSample[] = [];
+    for (const ptSample of explicitPointSamples) {
+      if (!deduped.some((existing) => okLabDistance(existing.lab, ptSample.lab) < 0.03)) {
+        deduped.push(ptSample);
+      }
+    }
+    const expectedCount = Math.min(maxColors, Math.max(1, aiFallbackHexes.length));
+    if (deduped.length >= expectedCount) {
+      const sorted = deduped.slice(0, maxColors).sort((a, b) => a.lab.L - b.lab.L);
+      return sorted.map((item, idx) => ({
+        hex: rgbToHex(item.r, item.g, item.b),
+        r: item.r,
+        g: item.g,
+        b: item.b,
+        lightness: item.lab.L,
+        point: { x: item.nx, y: item.ny },
+        weight: 1 / sorted.length,
+        role:
+          sorted.length === 1
+            ? 'base'
+            : idx === 0
+              ? 'shadow'
+              : idx === sorted.length - 1
+                ? 'highlight'
+                : 'base',
+      }));
     }
   }
 
   // 2. Grid-sample inside the region while filtering edge gradients (anti-aliasing / thin text strokes)
+  //    and decorative swatch-border waste colors.
   const regionW = Math.max(1, x1 - x0);
   const regionH = Math.max(1, y1 - y0);
   const step = Math.max(1, Math.floor(Math.sqrt((regionW * regionH) / 700)));
@@ -412,11 +499,14 @@ export function sampleColorsFromRegion(
         Math.abs(b - data[downIdx + 2]);
       if (diff > 95) continue;
 
+      const lab = rgbToOkLab(r, g, b);
+      if (isDecorativeWaste(lab)) continue;
+
       samples.push({
         r,
         g,
         b,
-        lab: rgbToOkLab(r, g, b),
+        lab,
         nx,
         ny,
       });
@@ -436,18 +526,16 @@ export function sampleColorsFromRegion(
         const b = data[idx + 2];
         const a = data[idx + 3];
         if (isBackgroundPixel(r, g, b, a, bg, 0.06)) continue;
-        samples.push({ r, g, b, lab: rgbToOkLab(r, g, b), nx, ny });
+        const lab = rgbToOkLab(r, g, b);
+        if (isDecorativeWaste(lab)) continue;
+        samples.push({ r, g, b, lab, nx, ny });
       }
     }
   }
 
   // If AI gave hint colors, lightly prefer samples close to the AI's hue family when region contains adjacent parts
   let filteredSamples = samples;
-  if (aiFallbackHexes.length > 0 && samples.length > 24) {
-    const aiLabs = aiFallbackHexes.map((h) => {
-      const rgb = hexToRgb(h);
-      return rgbToOkLab(rgb.r, rgb.g, rgb.b);
-    });
+  if (aiLabs.length > 0 && samples.length > 24) {
     const nearAi = samples.filter((s) =>
       aiLabs.some((al) => okLabDistance(s.lab, al) < 0.24),
     );
@@ -459,7 +547,29 @@ export function sampleColorsFromRegion(
   if (filteredSamples.length > 0) {
     const clustered = clusterLabSamples(filteredSamples, maxColors, 0.06);
     if (clustered.length > 0) {
-      return clustered;
+      // Ensure any confirmed near-background explicit swatch point (e.g. pure white circle) isn't pruned
+      const mergedResult = [...clustered];
+      for (const exp of explicitPointSamples) {
+        if (mergedResult.length >= maxColors) break;
+        const expIsBg = isBackgroundPixel(exp.r, exp.g, exp.b, 255, bg, 0.06);
+        if (!expIsBg) continue;
+        const alreadyPresent = mergedResult.some(
+          (c) => okLabDistance(rgbToOkLab(c.r, c.g, c.b), exp.lab) < 0.06,
+        );
+        if (!alreadyPresent) {
+          mergedResult.push({
+            hex: rgbToHex(exp.r, exp.g, exp.b),
+            r: exp.r,
+            g: exp.g,
+            b: exp.b,
+            lightness: exp.lab.L,
+            point: { x: exp.nx, y: exp.ny },
+            weight: 0.3,
+            role: 'highlight',
+          });
+        }
+      }
+      return mergedResult.sort((a, b) => a.lightness - b.lightness);
     }
   }
 

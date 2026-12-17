@@ -113,10 +113,18 @@ function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
     };
   }
   if (tag.role === 'effect') {
+    const shortEffectLabel =
+      tag.subPart === '眼泪/泪光'
+        ? '眼泪·保护'
+        : tag.subPart === '背后投影/阴影'
+          ? '背后投影·保护'
+          : tag.subPart === '阴影叠色'
+            ? '阴影·保护'
+            : '特效·保护';
     return {
-      text: '特效·保护',
+      text: shortEffectLabel,
       className: 'layer-tag-pill role-protected',
-      title: '光效/高光保护层：一键套用时自动跳过（点击可修改标签）',
+      title: `${tag.label}保护层：一键套用时自动跳过，避免误染（点击可修改标签）`,
     };
   }
   if (tag.role === 'background') {
@@ -502,6 +510,31 @@ export function LayerGradientPanel({
                           ))}
                         </select>
                       </label>
+
+                      {tagDraft.role === 'effect' && (
+                        <label className="layer-tag-editor-label">
+                          <span>特殊保护类型</span>
+                          <select
+                            className="layer-bind-select"
+                            value={tagDraft.subPart}
+                            onChange={(e) => {
+                              const nextSub = e.target.value;
+                              setTagDraft({
+                                ...tagDraft,
+                                category: 'other',
+                                subPart: nextSub,
+                                label: nextSub,
+                              });
+                            }}
+                          >
+                            {['眼泪/泪光', '背后投影/阴影', '阴影叠色', '高光'].map((sp) => (
+                              <option key={sp} value={sp}>
+                                {sp}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
 
                       {tagDraft.role === 'paint' && (
                         <label className="layer-tag-editor-label">

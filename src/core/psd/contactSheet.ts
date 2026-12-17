@@ -7,6 +7,9 @@ export interface ContactSheetItem {
   readonly name: string;
   readonly path: string;
   readonly blendMode: string;
+  readonly opacity: number;
+  readonly stackPosition: string;
+  readonly coverageRatio: number;
   readonly clipping: boolean;
   readonly dominantHex?: string;
 }
@@ -21,6 +24,17 @@ const SHEET_SIZE = 1024;
 const GRID_COLS = 4;
 const GRID_ROWS = 4;
 const MAX_LAYERS_PER_SHEET = GRID_COLS * GRID_ROWS - 1; // Cell 0 = full PSD overview, Cells 1..15 = layers
+
+function describeStackPosition(layerId: string, renderOrderIds: readonly string[]): string {
+  const total = renderOrderIds.length;
+  if (total === 0) return '中层';
+  const idx = renderOrderIds.indexOf(layerId);
+  if (idx === -1) return '中层';
+  const rank = idx + 1; // 1 = bottom-most, total = top-most
+  const ratio = total <= 1 ? 0.5 : idx / (total - 1);
+  const zone = ratio <= 0.25 ? '靠底' : ratio >= 0.75 ? '靠顶' : '中层';
+  return `第${rank}/${total}层·${zone}`;
+}
 
 /**
  * Renders 1 (or more if >15 layers) 1024×1024 numbered Contact Sheet JPEG(s):
@@ -80,6 +94,7 @@ export function buildPsdContactSheets(
   const drawH = doc.previewHeight * fitScale;
   const innerOffX = (cellW - drawW) / 2;
   const innerOffY = (cellH - drawH) / 2;
+  const totalPreviewArea = Math.max(1, doc.previewWidth * doc.previewHeight);
 
   for (let chunkStart = 0; chunkStart < targetLayers.length; chunkStart += MAX_LAYERS_PER_SHEET) {
     const chunk = targetLayers.slice(chunkStart, chunkStart + MAX_LAYERS_PER_SHEET);
@@ -156,7 +171,7 @@ export function buildPsdContactSheets(
           const lh = Math.max(2, layer.previewHeight * fitScale);
           ctx.drawImage(tmp, lx, ly, lw, lh);
 
-          // Crisp highlight bounding rectangle so even tiny eyes/gems pop immediately
+          // Crisp highlight bounding rectangle so even tiny eyes/gems/tears pop immediately
           ctx.strokeStyle = '#E05A2B';
           ctx.lineWidth = 2;
           ctx.strokeRect(lx - 1, ly - 1, lw + 2, lh + 2);
@@ -167,12 +182,20 @@ export function buildPsdContactSheets(
 
       drawBadge(cellX, cellY, `#${cellNumber}`, '#C94D24');
 
+      const coverageRatio = Math.min(
+        1,
+        (layer.previewWidth * layer.previewHeight) / totalPreviewArea,
+      );
+
       items.push({
         cellNumber,
         layerId: layer.id,
         name: layer.name,
         path: layer.path,
         blendMode: layer.blendMode,
+        opacity: layer.opacity,
+        stackPosition: describeStackPosition(layer.id, doc.renderOrderIds),
+        coverageRatio,
         clipping: layer.clipping,
         dominantHex: layer.dominantHex,
       });

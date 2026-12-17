@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { scanMissingColors } from '../color/coverage.ts';
 import { synthesizeGradientMapFromColors } from '../color/gradient.ts';
+import { detectBackgroundProfile, sampleColorsFromRegion } from '../color/sampler.ts';
 import {
   extractInitialLayerSemantics,
   isGenericLayerName,
@@ -240,3 +242,172 @@ describe('computePsdFingerprint: filename-independent template caching', () => {
     expect(fpChanged).not.toBe(fpA);
   });
 });
+
+describe('special anime PSD layers: tears and full-body/hair cast shadows', () => {
+  it('classifies eye tears and background cast shadows as protected effect layers and never pairs them to eyes/hair/skin', () => {
+    const tearNames = ['眼泪', '泪光', '眼角泪滴', '瞳孔高光', 'tears'];
+    for (const name of tearNames) {
+      const tag = parseLayerSemanticsFromName(makeLayer('T', name));
+      expect(tag?.role, `Expected ${name} to be effect`).toBe('effect');
+      expect(tag?.subPart).toBe('眼泪/泪光');
+    }
+
+    const castShadowNames = ['背后阴影', '头发投影', '身体阴影', '整体阴影', '角色投影', 'drop shadow'];
+    for (const name of castShadowNames) {
+      const tag = parseLayerSemanticsFromName(makeLayer('S', name));
+      expect(tag?.role, `Expected ${name} to be effect`).toBe('effect');
+      expect(tag?.subPart).toBe('背后投影/阴影');
+    }
+
+    const standaloneShadow = parseLayerSemanticsFromName(makeLayer('S0', '阴影'));
+    expect(standaloneShadow?.role).toBe('effect');
+    expect(standaloneShadow?.subPart).toBe('阴影叠色');
+
+    // Verify matchPartsToSemanticLayers skips tears & cast shadows while pairing real eyes & hair
+    const layers = [
+      makeLayer('L_cast', '背后阴影', { blendMode: 'multiply', opacity: 0.45 }),
+      makeLayer('L_back', '头发——后'),
+      makeLayer('L_eyes', '眼睛'),
+      makeLayer('L_tears', '眼泪', { opacity: 0.7 }),
+    ];
+    const tags = extractInitialLayerSemantics(layers);
+    const parts = [
+      makePart('p_eyes', 'body', '眼睛', '眼睛'),
+      makePart('p_back', 'hair', '后发', '后发'),
+    ];
+    const pairs = matchPartsToSemanticLayers(parts, layers, tags);
+    expect(pairs.get('p_eyes')).toEqual(['L_eyes']);
+    expect(pairs.get('p_back')).toEqual(['L_back']);
+    const assigned = [...pairs.values()].flat();
+    expect(assigned).not.toContain('L_tears');
+    expect(assigned).not.toContain('L_cast');
+  });
+});
+
+function createSwatchChartTestImage(): ImageData {
+  const width = 200;
+  const height = 200;
+  const data = new Uint8ClampedArray(width * height * 4);
+  // Fill pure white paper background #FFFFFF
+  data.fill(255);
+
+  const drawBorderedCircle = (
+    cx: number,
+    cy: number,
+    radius: number,
+    fillFn: (x: number, y: number) => [number, number, number],
+    borderRgb: [number, number, number] = [223, 107, 87], // #DF6B57 coral outline
+  ) => {
+    for (let y = Math.max(0, cy - radius - 4); y <= Math.min(height - 1, cy + radius + 4); y++) {
+      for (let x = Math.max(0, cx - radius - 4); x <= Math.min(width - 1, cx + radius + 4); x++) {
+        const dist = Math.hypot(x - cx, y - cy);
+        const idx = (y * width + x) * 4;
+        if (dist <= radius - 3) {
+          const [r, g, b] = fillFn(x, y);
+          data[idx] = r;
+          data[idx + 1] = g;
+          data[idx + 2] = b;
+          data[idx + 3] = 255;
+        } else if (dist <= radius) {
+          data[idx] = borderRgb[0];
+          data[idx + 1] = borderRgb[1];
+          data[idx + 2] = borderRgb[2];
+          data[idx + 3] = 255;
+        }
+      }
+    }
+  };
+
+  // Top-left pair ("衣服2"): pure white #FFFFFF left circle + pale grey #E2DBE0 right circle, coral outline
+  drawBorderedCircle(45, 50, 24, () => [255, 255, 255]);
+  drawBorderedCircle(105, 50, 24, () => [226, 219, 224]);
+
+  // Bottom-left single striped swatch ("挑染"): mint green #9AF48E + hot pink #F46F93 inside coral outline
+  drawBorderedCircle(45, 135, 24, (_x, y) =>
+    y >= 127 && y <= 143 ? [244, 111, 147] : [154, 244, 142],
+  );
+
+  // Bottom-right unassigned sky-blue circle (#88C8F4) to ensure anti-omission still detects real omitted swatches
+  drawBorderedCircle(145, 135, 24, () => [136, 200, 244]);
+
+  return { width, height, data, colorSpace: 'srgb' } as ImageData;
+}
+
+describe('bordered swatch-chart sampling & anti-omission filtering', () => {
+  it('preserves pure white swatch inside coral border and never contaminates with border color', () => {
+    const img = createSwatchChartTestImage();
+    const bg = detectBackgroundProfile(img);
+
+    const cloth2Colors = sampleColorsFromRegion(
+      img,
+      { x: 0.08, y: 0.1, width: 0.58, height: 0.3 },
+      [
+        { x: 45 / 200, y: 50 / 200 }, // Center of pure white circle
+        { x: 105 / 200, y: 50 / 200 }, // Center of pale grey circle
+      ],
+      bg,
+      [],
+      ['#FFFFFF', '#E2DBE0'],
+      4,
+      { cardLayout: 'swatch-chart', wasteColorHexes: ['#DF6B57'] },
+    );
+
+    const hexes = cloth2Colors.map((c) => c.hex);
+    expect(hexes).toContain('#FFFFFF');
+    expect(hexes).toContain('#E2DBE0');
+    expect(hexes).not.toContain('#DF6B57');
+    expect(hexes.length).toBe(2);
+  });
+
+  it('extracts both stripes from a striped swatch while excluding coral border wasteColors even on grid fallback', () => {
+    const img = createSwatchChartTestImage();
+    const bg = detectBackgroundProfile(img);
+
+    // Simulate VLM placing only 1 sample point while reporting 2 aiColors -> triggers grid fallback
+    const streakColors = sampleColorsFromRegion(
+      img,
+      { x: 0.08, y: 0.52, width: 0.32, height: 0.32 },
+      [{ x: 45 / 200, y: 135 / 200 }],
+      bg,
+      [],
+      ['#9AF48E', '#F46F93'],
+      4,
+      { cardLayout: 'swatch-chart', wasteColorHexes: ['#DF6B57'] },
+    );
+
+    const hexes = streakColors.map((c) => c.hex);
+    expect(hexes).toContain('#9AF48E');
+    expect(hexes).toContain('#F46F93');
+    expect(hexes).not.toContain('#DF6B57');
+  });
+
+  it('suppresses false missing-color alerts for decorative swatch borders while catching real unassigned swatches', () => {
+    const img = createSwatchChartTestImage();
+    const bg = detectBackgroundProfile(img);
+
+    const recognizedParts: ColorPart[] = [
+      {
+        ...makePart('p_cloth2', 'clothing', '上衣/主体', '衣服2'),
+        colors: [
+          { hex: '#E2DBE0', r: 226, g: 219, b: 224, lightness: 0.89, weight: 0.5, role: 'shadow' },
+          { hex: '#FFFFFF', r: 255, g: 255, b: 255, lightness: 1.0, weight: 0.5, role: 'highlight' },
+        ],
+      },
+      {
+        ...makePart('p_streak', 'hair', '挑染', '挑染'),
+        colors: [
+          { hex: '#F46F93', r: 244, g: 111, b: 147, lightness: 0.68, weight: 0.5, role: 'shadow' },
+          { hex: '#9AF48E', r: 154, g: 244, b: 142, lightness: 0.88, weight: 0.5, role: 'highlight' },
+        ],
+      },
+    ];
+
+    const missing = scanMissingColors(img, recognizedParts, bg, [], 0.095, ['#DF6B57']);
+    const missingHexes = missing.map((m) => m.hex);
+    // Coral decorative circle borders must NOT appear as missing colors!
+    expect(missingHexes).not.toContain('#DF6B57');
+    // Unassigned sky-blue swatch MUST still be caught!
+    expect(missing.some((m) => m.r < 160 && m.b > 220)).toBe(true);
+  });
+});
+

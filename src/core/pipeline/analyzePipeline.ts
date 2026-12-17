@@ -127,6 +127,10 @@ export function runColorCardAnalysisPipeline(
           }
         }
 
+        const wasteColorHexes = (vlm.wasteColors ?? []).filter((h) =>
+          /^#?[0-9a-fA-F]{6}$/.test(h.trim()),
+        );
+
         // Ground-truth every VLM part against exact local PNG pixels
         const rawParts: ColorPart[] = vlm.parts.map((vp, idx) => {
           const region = normalizeRect(vp.region);
@@ -143,6 +147,10 @@ export function runColorCardAnalysisPipeline(
             mergedIgnored,
             vp.aiColors ?? [],
             4,
+            {
+              cardLayout: vlm.cardLayout,
+              wasteColorHexes,
+            },
           );
 
           const anchor: NormalizedPoint =
@@ -185,13 +193,14 @@ export function runColorCardAnalysisPipeline(
           };
         });
 
-        // Anti-omission global coverage scan
+        // Anti-omission global coverage scan (ignoring uniform swatch-border wasteColors)
         const missingColors = scanMissingColors(
           input.imageData,
           parts,
           bg,
           mergedIgnored,
           0.095,
+          wasteColorHexes,
         );
 
         return {

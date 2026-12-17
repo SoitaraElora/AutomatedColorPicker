@@ -44,7 +44,7 @@ export const CATEGORY_METADATA: Record<PartCategory, CategoryMeta> = {
   other: {
     id: 'other',
     label: '线稿与杂项',
-    subParts: ['线稿', '阴影叠色', '高光', '其他部件'],
+    subParts: ['线稿', '眼泪/泪光', '背后投影/阴影', '阴影叠色', '高光', '其他部件'],
   },
 };
 

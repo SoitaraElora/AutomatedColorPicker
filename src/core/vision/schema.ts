@@ -32,7 +32,9 @@ export const VlmIgnoredRegionSchema = Schema.Struct({
 });
 
 export const VlmAnalysisResponseSchema = Schema.Struct({
+  cardLayout: Schema.optionalKey(Schema.Literals(['chibi', 'swatch-chart', 'mixed'])),
   globalNotes: Schema.optionalKey(Schema.String),
+  wasteColors: Schema.optionalKey(Schema.Array(Schema.String)),
   ignoredRegions: Schema.optionalKey(Schema.Array(VlmIgnoredRegionSchema)),
   parts: Schema.Array(VlmPartSchema),
 });

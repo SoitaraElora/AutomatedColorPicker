@@ -62,7 +62,17 @@ function formatLayerOptionLabel(
 ): string {
   if (!tag) return `${layer.path} [未打标]`;
   if (tag.role === 'lineart') return `${layer.path} [线稿·保护]`;
-  if (tag.role === 'effect') return `${layer.path} [特效·保护]`;
+  if (tag.role === 'effect') {
+    const label =
+      tag.subPart === '眼泪/泪光'
+        ? '眼泪·保护'
+        : tag.subPart === '背后投影/阴影'
+          ? '背后投影·保护'
+          : tag.subPart === '阴影叠色'
+            ? '阴影·保护'
+            : '特效·保护';
+    return `${layer.path} [${label}]`;
+  }
   if (tag.role === 'background') return `${layer.path} [背景·保护]`;
   return `${layer.path} [${tag.label}]`;
 }

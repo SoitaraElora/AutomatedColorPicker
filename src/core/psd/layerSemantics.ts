@@ -85,7 +85,7 @@ interface SemanticRule {
 }
 
 const STRUCTURED_SEMANTIC_RULES: readonly SemanticRule[] = [
-  // Lineart & Effects & Background (highest protection priority!)
+  // Lineart, Special Protected Effects (Tears, Cast Shadows, Glow), & Background
   {
     category: 'other',
     subPart: '线稿',
@@ -96,11 +96,37 @@ const STRUCTURED_SEMANTIC_RULES: readonly SemanticRule[] = [
   },
   {
     category: 'other',
+    subPart: '眼泪/泪光',
+    role: 'effect',
+    label: '眼泪/泪光',
+    patterns: [/(?:眼泪|泪光|泪滴|泪水|含泪|眼角泪|眼高光|瞳孔高光|tears?|teardrop|eye\s*highlight)/i],
+    priority: 96,
+  },
+  {
+    category: 'other',
+    subPart: '背后投影/阴影',
+    role: 'effect',
+    label: '背后投影/阴影',
+    patterns: [
+      /(?:背后阴影|后背阴影|整体阴影|背景阴影|人物阴影|身体阴影|人物投影|身体投影|头发投影|背后投影|投影|落影|环境阴影|阴影叠层|正片叠底阴影|drop\s*shadow|cast\s*shadow|back\s*shadow|bg\s*shadow)/i,
+    ],
+    priority: 95,
+  },
+  {
+    category: 'other',
     subPart: '高光',
     role: 'effect',
     label: '发光/高光',
     patterns: [/(?:高光|发光|光效|辉光|光晕|特效|氛围光|粒子|星光|glow|sparkle|bloom|fx|effect)/i],
-    priority: 95,
+    priority: 94,
+  },
+  {
+    category: 'other',
+    subPart: '阴影叠色',
+    role: 'effect',
+    label: '阴影叠色',
+    patterns: [/^(?:阴影|影层|暗部叠色|shadow)(?:\s*\d+)?$/i],
+    priority: 93,
   },
   {
     category: 'accessory',

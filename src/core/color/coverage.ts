@@ -205,6 +205,7 @@ export function scanMissingColors(
   bg: BackgroundProfile,
   ignoredRegions: readonly IgnoredRegion[],
   deltaEThreshold = 0.095,
+  wasteColorHexes: readonly string[] = [],
 ): MissingColorCluster[] {
   const { buckets, totalFgPixels } = scanForegroundBuckets(imageData, bg, ignoredRegions);
   if (totalFgPixels === 0) return [];
@@ -216,6 +217,14 @@ export function scanMissingColors(
     for (const c of part.colors) {
       assignedLabs.push(rgbToOkLab(c.r, c.g, c.b));
     }
+  }
+
+  const wasteLabs: OkLabColor[] = [];
+  for (const raw of wasteColorHexes) {
+    const trimmed = raw.trim();
+    if (!/^#?[0-9a-fA-F]{6}$/.test(trimmed)) continue;
+    const rgb = hexToRgb(trimmed);
+    wasteLabs.push(rgbToOkLab(rgb.r, rgb.g, rgb.b));
   }
 
   const missing: MissingColorCluster[] = [];
@@ -234,6 +243,11 @@ export function scanMissingColors(
       (al) => okLabDistance(al, bucket.lab) < deltaEThreshold,
     );
     if (alreadyCovered) continue;
+
+    // Skip uniform decorative swatch-border / text ink colors explicitly flagged by VLM
+    if (wasteLabs.some((wl) => okLabDistance(wl, bucket.lab) < 0.095)) {
+      continue;
+    }
 
     const avgNx = clamp01(bucket.sumNx / bucket.count);
     const avgNy = clamp01(bucket.sumNy / bucket.count);
