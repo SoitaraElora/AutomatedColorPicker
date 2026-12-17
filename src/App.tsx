@@ -83,6 +83,7 @@ export function App() {
 
   // UI & async statuses
   const [isParsingPsd, setIsParsingPsd] = useState(false);
+  const [parseProgress, setParseProgress] = useState<{ readonly completed: number; readonly total: number } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isExporting, setIsExporting] = useState<'psd' | 'png' | 'swatches' | null>(null);
   const [aiModalOpen, setAiModalOpen] = useState(false);
@@ -91,13 +92,13 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const toastSeq = useRef(0);
-  const pushToast = useCallback((text: string) => {
+  const pushToast = useCallback((text: string, durationMs = 3800) => {
     toastSeq.current += 1;
     const id = toastSeq.current;
     setToasts((prev) => [...prev.slice(-2), { id, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
+    }, durationMs);
   }, []);
 
   // Clean up colorCard ObjectURL on unmount or swap
@@ -112,20 +113,24 @@ export function App() {
     (gm) => gm.enabled && gm.strength > 0,
   ).length;
 
-  // === Import PSD via Effect-TS Web Worker Service ===
-  const loadPsdFromBuffer = useCallback(
-    async (fileName: string, buffer: ArrayBuffer) => {
+  // === Import PSD via Streaming Effect-TS Web Worker Service (0 MB main-thread copy) ===
+  const loadPsdFromBlob = useCallback(
+    async (fileName: string, file: Blob) => {
       setIsParsingPsd(true);
+      setParseProgress(null);
       const outcome = await Effect.runPromise(
-        parsePsdEffect(fileName, buffer).pipe(
+        parsePsdEffect(fileName, file, {
+          onProgress: (completed, total) => setParseProgress({ completed, total }),
+        }).pipe(
           Effect.map((doc) => ({ ok: true as const, doc })),
           Effect.catch((err) => Effect.succeed({ ok: false as const, message: err.message })),
         ),
       );
       setIsParsingPsd(false);
+      setParseProgress(null);
 
       if (!outcome.ok) {
-        pushToast(outcome.message);
+        pushToast(outcome.message, 6800);
         return null;
       }
 
@@ -149,7 +154,10 @@ export function App() {
         })),
       );
 
-      pushToast(`已导入 PSD「${fileName}」（${doc.width}×${doc.height} · ${doc.renderOrderIds.length} 像素层）`);
+      const sizeMb = (doc.fileSizeBytes / (1024 * 1024)).toFixed(1);
+      pushToast(
+        `已导入 PSD「${fileName}」（${sizeMb} MB · ${doc.width}×${doc.height} · ${doc.renderOrderIds.length} 有效像素层）`,
+      );
       return doc;
     },
     [pushToast],
@@ -157,10 +165,9 @@ export function App() {
 
   const handleImportPsdFile = useCallback(
     async (file: File) => {
-      const buffer = await file.arrayBuffer();
-      await loadPsdFromBuffer(file.name, buffer);
+      await loadPsdFromBlob(file.name, file);
     },
-    [loadPsdFromBuffer],
+    [loadPsdFromBlob],
   );
 
   // === Import Color Card PNG ===
@@ -173,7 +180,7 @@ export function App() {
         ),
       );
       if (!outcome.ok) {
-        pushToast(outcome.message);
+        pushToast(outcome.message, 5500);
         return null;
       }
       setColorCard(outcome.img);
@@ -212,7 +219,7 @@ export function App() {
       setHighlightedMissingId(null);
 
       for (const w of result.warnings) {
-        pushToast(w);
+        pushToast(w, 6000);
       }
 
       const engineTag =
@@ -235,16 +242,17 @@ export function App() {
   const handleLoadDemo = useCallback(async () => {
     try {
       const demoPsd = generateDemoPsdBuffer();
-      const doc = await loadPsdFromBuffer(demoPsd.fileName, demoPsd.buffer);
+      const demoBlob = new Blob([demoPsd.buffer], { type: 'image/vnd.adobe.photoshop' });
+      const doc = await loadPsdFromBlob(demoPsd.fileName, demoBlob);
       const demoCard = await generateDemoColorCardBlob();
       const card = await loadColorCardFromBlob(demoCard.blob, demoCard.fileName);
       if (card) {
         await runAnalysisFor(card, doc, visionConfig);
       }
     } catch (err) {
-      pushToast(`载入示例工程失败：${err instanceof Error ? err.message : String(err)}`);
+      pushToast(`载入示例工程失败：${err instanceof Error ? err.message : String(err)}`, 6000);
     }
-  }, [loadPsdFromBuffer, loadColorCardFromBlob, runAnalysisFor, visionConfig, pushToast]);
+  }, [loadPsdFromBlob, loadColorCardFromBlob, runAnalysisFor, visionConfig, pushToast]);
 
   // === Palette & Eyedropper Actions ===
   const handleUpdatePart = useCallback((partId: string, patch: Partial<ColorPart>) => {
@@ -593,6 +601,7 @@ export function App() {
         psdName={psdDoc?.fileName ?? null}
         cardName={colorCard?.fileName ?? null}
         isParsingPsd={isParsingPsd}
+        parseProgress={parseProgress}
         isAnalyzing={isAnalyzing}
         visionConfig={visionConfig}
         activeMapCount={activeMapCount}

@@ -15,6 +15,7 @@ interface TopBarProps {
   readonly psdName: string | null;
   readonly cardName: string | null;
   readonly isParsingPsd: boolean;
+  readonly parseProgress: { readonly completed: number; readonly total: number } | null;
   readonly isAnalyzing: boolean;
   readonly visionConfig: VisionProviderConfig;
   readonly activeMapCount: number;
@@ -30,6 +31,7 @@ export function TopBar({
   psdName,
   cardName,
   isParsingPsd,
+  parseProgress,
   isAnalyzing,
   visionConfig,
   activeMapCount,
@@ -43,6 +45,14 @@ export function TopBar({
   const psdInputRef = useRef<HTMLInputElement>(null);
   const cardInputRef = useRef<HTMLInputElement>(null);
   const aiReady = isVlmConfigured(visionConfig);
+
+  const psdButtonLabel = isParsingPsd
+    ? parseProgress && parseProgress.total > 0
+      ? `解析 ${parseProgress.completed}/${parseProgress.total}`
+      : '读取 PSD…'
+    : psdName
+      ? '更换 PSD'
+      : '导入 PSD';
 
   return (
     <header className="topbar">
@@ -72,7 +82,7 @@ export function TopBar({
           ref={psdInputRef}
           id="input-psd-file"
           type="file"
-          accept=".psd,image/vnd.adobe.photoshop"
+          accept=".psd,.psb,image/vnd.adobe.photoshop"
           style={{ display: 'none' }}
           onChange={(e) => {
             const file = e.target.files?.[0];
@@ -99,10 +109,10 @@ export function TopBar({
           className="btn btn-surface"
           disabled={isParsingPsd}
           onClick={() => psdInputRef.current?.click()}
-          title={psdName ? `当前 PSD：${psdName}` : '导入分层 PSD 源文件'}
+          title={psdName ? `当前 PSD：${psdName}` : '导入分层 PSD / PSB 源文件'}
         >
           {isParsingPsd ? <Loader2 size={14} className="spin" /> : <FolderInput size={14} />}
-          <span>{psdName ? '更换 PSD' : '导入 PSD'}</span>
+          <span>{psdButtonLabel}</span>
         </button>
 
         <button

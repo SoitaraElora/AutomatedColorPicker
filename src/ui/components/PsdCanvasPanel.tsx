@@ -206,7 +206,7 @@ export function PsdCanvasPanel({
       <input
         ref={psdInputRef}
         type="file"
-        accept=".psd,image/vnd.adobe.photoshop"
+        accept=".psd,.psb,image/vnd.adobe.photoshop"
         style={{ display: 'none' }}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -330,7 +330,7 @@ export function PsdCanvasPanel({
         onDrop={(e) => {
           e.preventDefault();
           const file = e.dataTransfer.files?.[0];
-          if (file && file.name.toLowerCase().endsWith('.psd')) {
+          if (file && /\.(psd|psb)$/i.test(file.name)) {
             onImportPsdFile(file);
           }
         }}

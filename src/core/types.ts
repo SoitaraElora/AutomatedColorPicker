@@ -183,6 +183,7 @@ export interface PsdLayerNode {
 
 export interface PsdDocumentModel {
   readonly fileName: string;
+  readonly fileSizeBytes: number;
   readonly width: number;
   readonly height: number;
   readonly previewScale: number;
@@ -192,8 +193,8 @@ export interface PsdDocumentModel {
   readonly layers: readonly PsdLayerNode[];
   /** Render order (bottom-most first) of leaf layers that have pixel data */
   readonly renderOrderIds: readonly string[];
-  /** Original raw PSD buffer kept for lossless full-resolution PSD writeback */
-  readonly rawBuffer: ArrayBuffer;
+  /** Disk-backed File/Blob reference (0 MB JS heap) read on-demand during full-res export */
+  readonly sourceFile: Blob;
 }
 
 export interface ColorCardImage {

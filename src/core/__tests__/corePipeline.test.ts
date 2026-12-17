@@ -35,6 +35,11 @@ import {
 } from '../color/oklab.ts';
 import { buildProcreateSwatchesFile } from '../color/procreateSwatches.ts';
 import { detectBackgroundProfile, samplePixelPatch } from '../color/sampler.ts';
+import {
+  exportBakedPsdBufferCore,
+  exportFullResPngRgbaCore,
+  parsePsdBufferCore,
+} from '../psd/psdCore.ts';
 import type { ColorPart, PsdLayerNode, SampledColor } from '../types.ts';
 import { VlmAnalysisResponseSchema } from '../vision/schema.ts';
 import { extractJsonObjectString } from '../vision/vlmClient.ts';
@@ -361,5 +366,104 @@ describe('Compositor, ag-psd roundtrip & Procreate .swatches export', () => {
     expect(parsed[0].swatches).toHaveLength(30);
     expect(parsed[0].swatches[0]).not.toBeNull();
     expect(parsed[0].swatches[2]).toBeNull();
+  });
+
+  it('streams large full-canvas Procreate-style PSDs with tight preview trimming and zero-recode export', () => {
+    const W = 1000;
+    const H = 600;
+    // Layer 1: sparse full-canvas layer (only a 100x100 gray patch at x=400..500, y=200..300)
+    const sparse = new Uint8ClampedArray(W * H * 4);
+    for (let y = 200; y < 300; y++) {
+      for (let x = 400; x < 500; x++) {
+        const i = (y * W + x) * 4;
+        sparse[i] = 128;
+        sparse[i + 1] = 128;
+        sparse[i + 2] = 128;
+        sparse[i + 3] = 255;
+      }
+    }
+    // Layer 2: completely blank scratch layer
+    const blank = new Uint8ClampedArray(W * H * 4);
+    // Layer 3: untouched accent layer (50x50 patch at x=100..150, y=100..150)
+    const untouched = new Uint8ClampedArray(W * H * 4);
+    for (let y = 100; y < 150; y++) {
+      for (let x = 100; x < 150; x++) {
+        const i = (y * W + x) * 4;
+        untouched[i] = 40;
+        untouched[i + 1] = 180;
+        untouched[i + 2] = 220;
+        untouched[i + 3] = 255;
+      }
+    }
+
+    const bytes = writePsdUint8Array({
+      width: W,
+      height: H,
+      children: [
+        { name: '稀疏前发', left: 0, top: 0, right: W, bottom: H, imageData: { width: W, height: H, data: sparse } },
+        { name: '空白草稿', left: 0, top: 0, right: W, bottom: H, imageData: { width: W, height: H, data: blank } },
+        { name: '未改动眼睛', left: 0, top: 0, right: W, bottom: H, imageData: { width: W, height: H, data: untouched } },
+      ],
+    });
+    const rawBuf = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(rawBuf).set(bytes);
+
+    let lastProgress = { completed: 0, total: 0 };
+    const parsed = parsePsdBufferCore(rawBuf, 500, (completed, total) => {
+      lastProgress = { completed, total };
+    });
+
+    expect(parsed.width).toBe(1000);
+    expect(parsed.height).toBe(600);
+    expect(parsed.previewScale).toBe(0.5);
+    expect(lastProgress).toEqual({ completed: 3, total: 3 });
+
+    // Blank layer should be skipped from renderOrderIds (0 bytes allocated!)
+    const sparseNode = parsed.layers.find((l) => l.name === '稀疏前发')!;
+    const blankNode = parsed.layers.find((l) => l.name === '空白草稿')!;
+    expect(blankNode.hasPixels).toBe(false);
+    expect(parsed.renderOrderIds).toHaveLength(2);
+
+    // Sparse layer preview should be tightly trimmed (~50x50 instead of 500x300!)
+    expect(sparseNode.hasPixels).toBe(true);
+    expect(sparseNode.previewWidth).toBeLessThanOrEqual(52);
+    expect(sparseNode.previewHeight).toBeLessThanOrEqual(52);
+    expect(sparseNode.previewLeft).toBe(200);
+    expect(sparseNode.previewTop).toBe(100);
+
+    // Apply gradient map ONLY to sparse layer, keep untouched layer via zero-recode rawData pass-through
+    const gm = synthesizeGradientMapFromColors(
+      [
+        { hex: '#2A1018', r: 42, g: 16, b: 24, lightness: 0.2, weight: 0.5, role: 'shadow' },
+        { hex: '#E04868', r: 224, g: 72, b: 104, lightness: 0.6, weight: 0.5, role: 'highlight' },
+      ],
+      { style: 'exact' },
+    );
+
+    const exportedPsdBuf = exportBakedPsdBufferCore({
+      rawBuffer: rawBuf,
+      gradientMaps: { [sparseNode.id]: gm },
+      visibilityOverrides: {},
+      keepOriginalBackup: true,
+    });
+    const reParsed = parsePsdBufferCore(exportedPsdBuf, 500);
+    // Should include hidden backup copy + recolored layer + blank + untouched = 4 layers
+    expect(reParsed.layers).toHaveLength(4);
+    expect(reParsed.layers.some((l) => l.name.includes('原色备份') && l.hidden)).toBe(true);
+
+    // Streaming full-res PNG export produces exact 1000x600 RGBA buffer with recolored pixels at (450, 250)
+    const pngRes = exportFullResPngRgbaCore({
+      rawBuffer: rawBuf,
+      gradientMaps: { [sparseNode.id]: gm },
+      visibilityOverrides: {},
+      backgroundColor: null,
+    });
+    expect(pngRes.width).toBe(1000);
+    expect(pngRes.height).toBe(600);
+    const pngRgba = new Uint8ClampedArray(pngRes.rgbaBuffer);
+    const sampleIdx = (250 * 1000 + 450) * 4;
+    // Mid-gray (128,128,128) recolored toward reddish-pink (R noticeably higher than G & B)
+    expect(pngRgba[sampleIdx]).toBeGreaterThan(pngRgba[sampleIdx + 1] + 40);
+    expect(pngRgba[sampleIdx + 3]).toBe(255);
   });
 });

@@ -61,47 +61,59 @@ function blendChannel(mode: BlendMode, cb: number, cs: number): number {
 }
 
 /**
- * Composites PSD layers in bottom-to-top order with accurate Porter-Duff alpha compositing,
- * PSD blend modes, layer opacity, clipping masks, and per-layer Gradient Maps.
- * Used for 100% full-resolution PNG export, PSD composite preview writing, and WebGL fallback.
+ * Streaming layer-by-layer CPU compositor.
+ * Allocates only ONE output RGBA canvas + ONE clip-base alpha buffer so even 200MB+ PSDs
+ * with 80+ high-res layers never hold more than 1 decoded layer in RAM during full-res export.
  */
-export function compositeLayersCpu(
-  canvasWidth: number,
-  canvasHeight: number,
-  layersBottomToTop: readonly CompositorLayerInput[],
-  backgroundColor: string | null = null,
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(canvasWidth * canvasHeight * 4);
+export class StreamingCpuCompositor {
+  private readonly canvasWidth: number;
+  private readonly canvasHeight: number;
+  private readonly out: Uint8ClampedArray;
+  private clipBaseAlpha: Uint8Array | null = null;
+  private clipBaseVisible = false;
 
-  if (backgroundColor) {
-    const bg = hexToRgb(backgroundColor);
-    for (let i = 0; i < out.length; i += 4) {
-      out[i] = bg.r;
-      out[i + 1] = bg.g;
-      out[i + 2] = bg.b;
-      out[i + 3] = 255;
+  constructor(canvasWidth: number, canvasHeight: number, backgroundColor: string | null = null) {
+    this.canvasWidth = canvasWidth;
+    this.canvasHeight = canvasHeight;
+    this.out = new Uint8ClampedArray(canvasWidth * canvasHeight * 4);
+
+    if (backgroundColor) {
+      const bg = hexToRgb(backgroundColor);
+      for (let i = 0; i < this.out.length; i += 4) {
+        this.out[i] = bg.r;
+        this.out[i + 1] = bg.g;
+        this.out[i + 2] = bg.b;
+        this.out[i + 3] = 255;
+      }
     }
   }
 
-  // Track the alpha buffer of the latest non-clipping base layer so clipped layers mask accurately
-  let clipBaseAlpha: Float32Array | null = null;
-  let clipBaseVisible = false;
-
-  for (const layer of layersBottomToTop) {
-    if (!layer.clipping) {
-      clipBaseVisible = layer.visible && layer.opacity > 0;
-      if (clipBaseVisible) {
-        clipBaseAlpha = new Float32Array(canvasWidth * canvasHeight);
-      } else {
-        clipBaseAlpha = null;
+  /**
+   * Inform the compositor about a non-clipping layer even when hidden or empty
+   * so subsequent clipped layers know whether their clip base is visible.
+   */
+  public beginLayerSlot(clipping: boolean, visible: boolean, opacity: number): boolean {
+    if (!clipping) {
+      this.clipBaseVisible = visible && opacity > 0;
+      if (this.clipBaseVisible) {
+        if (!this.clipBaseAlpha) {
+          this.clipBaseAlpha = new Uint8Array(this.canvasWidth * this.canvasHeight);
+        } else {
+          this.clipBaseAlpha.fill(0);
+        }
       }
     }
+    if (!visible || opacity <= 0) return false;
+    if (clipping && !this.clipBaseVisible) return false;
+    return true;
+  }
 
-    if (!layer.visible || layer.opacity <= 0) {
-      continue;
-    }
-    if (layer.clipping && (!clipBaseVisible || !clipBaseAlpha)) {
-      continue;
+  /**
+   * Composites one single decoded layer into the output buffer.
+   */
+  public compositeLayer(layer: CompositorLayerInput): void {
+    if (!this.beginLayerSlot(layer.clipping, layer.visible, layer.opacity)) {
+      return;
     }
 
     const srcPixels =
@@ -112,8 +124,11 @@ export function compositeLayersCpu(
     const layerOpacity = Math.max(0, Math.min(1, layer.opacity));
     const startX = Math.max(0, layer.left);
     const startY = Math.max(0, layer.top);
-    const endX = Math.min(canvasWidth, layer.left + layer.width);
-    const endY = Math.min(canvasHeight, layer.top + layer.height);
+    const endX = Math.min(this.canvasWidth, layer.left + layer.width);
+    const endY = Math.min(this.canvasHeight, layer.top + layer.height);
+    const out = this.out;
+    const clipBase = this.clipBaseAlpha;
+    const cw = this.canvasWidth;
 
     for (let y = startY; y < endY; y++) {
       const sy = y - layer.top;
@@ -122,16 +137,16 @@ export function compositeLayersCpu(
         const sIdx = (sy * layer.width + sx) * 4;
         const saRaw = (srcPixels[sIdx + 3] / 255) * layerOpacity;
 
-        const pIdx = y * canvasWidth + x;
-        if (!layer.clipping && clipBaseAlpha) {
-          clipBaseAlpha[pIdx] = saRaw;
+        const pIdx = y * cw + x;
+        if (!layer.clipping && clipBase) {
+          clipBase[pIdx] = clampByte(saRaw * 255);
         }
 
         if (saRaw <= 0) continue;
 
         let sa = saRaw;
-        if (layer.clipping && clipBaseAlpha) {
-          const baseA = clipBaseAlpha[pIdx];
+        if (layer.clipping && clipBase) {
+          const baseA = clipBase[pIdx] / 255;
           if (baseA <= 0) continue;
           sa = saRaw * baseA;
         }
@@ -159,7 +174,6 @@ export function compositeLayersCpu(
         const bg = blendChannel(layer.blendMode, dg, sg);
         const bb = blendChannel(layer.blendMode, db, sb);
 
-        // Standard W3C Compositing & Blending formula for non-premultiplied RGBA
         const outA = sa + da * (1 - sa);
         if (outA <= 1e-5) {
           out[dIdx + 3] = 0;
@@ -182,5 +196,24 @@ export function compositeLayersCpu(
     }
   }
 
-  return out;
+  public finish(): Uint8ClampedArray {
+    this.clipBaseAlpha = null;
+    return this.out;
+  }
+}
+
+/**
+ * Convenience batch wrapper used by CPU preview fallback & unit tests.
+ */
+export function compositeLayersCpu(
+  canvasWidth: number,
+  canvasHeight: number,
+  layersBottomToTop: readonly CompositorLayerInput[],
+  backgroundColor: string | null = null,
+): Uint8ClampedArray {
+  const compositor = new StreamingCpuCompositor(canvasWidth, canvasHeight, backgroundColor);
+  for (const layer of layersBottomToTop) {
+    compositor.compositeLayer(layer);
+  }
+  return compositor.finish();
 }

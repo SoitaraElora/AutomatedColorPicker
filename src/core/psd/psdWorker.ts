@@ -9,14 +9,15 @@ export interface ParsePsdRequest {
   readonly type: 'parse';
   readonly requestId: string;
   readonly fileName: string;
-  readonly buffer: ArrayBuffer;
+  /** Disk-backed File/Blob passed by reference (0 MB main-thread copy) */
+  readonly file: Blob;
   readonly maxPreviewDimension: number;
 }
 
 export interface ExportPsdRequest {
   readonly type: 'export-psd';
   readonly requestId: string;
-  readonly rawBuffer: ArrayBuffer;
+  readonly file: Blob;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
   readonly keepOriginalBackup: boolean;
@@ -25,13 +26,20 @@ export interface ExportPsdRequest {
 export interface ExportPngRequest {
   readonly type: 'export-png';
   readonly requestId: string;
-  readonly rawBuffer: ArrayBuffer;
+  readonly file: Blob;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
   readonly backgroundColor: string | null;
 }
 
 export type PsdWorkerRequest = ParsePsdRequest | ExportPsdRequest | ExportPngRequest;
+
+export interface ParsePsdProgressResponse {
+  readonly type: 'progress';
+  readonly requestId: string;
+  readonly completed: number;
+  readonly total: number;
+}
 
 export interface ParsePsdResponse {
   readonly type: 'parse-ok';
@@ -66,21 +74,37 @@ export interface WorkerErrorResponse {
 }
 
 export type PsdWorkerResponse =
+  | ParsePsdProgressResponse
   | ParsePsdResponse
   | ExportPsdResponse
   | ExportPngResponse
   | WorkerErrorResponse;
+
+async function readBlobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return await blob.arrayBuffer();
+  }
+  return await new Response(blob).arrayBuffer();
+}
 
 const workerScope = self as unknown as {
   onmessage: ((ev: MessageEvent<PsdWorkerRequest>) => void) | null;
   postMessage: (message: PsdWorkerResponse, transfer?: Transferable[]) => void;
 };
 
-workerScope.onmessage = (event: MessageEvent<PsdWorkerRequest>) => {
+workerScope.onmessage = async (event: MessageEvent<PsdWorkerRequest>) => {
   const req = event.data;
   try {
     if (req.type === 'parse') {
-      const parsed = parsePsdBufferCore(req.buffer, req.maxPreviewDimension);
+      const buffer = await readBlobToArrayBuffer(req.file);
+      const parsed = parsePsdBufferCore(buffer, req.maxPreviewDimension, (completed, total) => {
+        workerScope.postMessage({
+          type: 'progress',
+          requestId: req.requestId,
+          completed,
+          total,
+        });
+      });
       workerScope.postMessage(
         {
           type: 'parse-ok',
@@ -96,7 +120,13 @@ workerScope.onmessage = (event: MessageEvent<PsdWorkerRequest>) => {
         parsed.transferables,
       );
     } else if (req.type === 'export-psd') {
-      const psdBytes = exportBakedPsdBufferCore(req);
+      const rawBuffer = await readBlobToArrayBuffer(req.file);
+      const psdBytes = exportBakedPsdBufferCore({
+        rawBuffer,
+        gradientMaps: req.gradientMaps,
+        visibilityOverrides: req.visibilityOverrides,
+        keepOriginalBackup: req.keepOriginalBackup,
+      });
       workerScope.postMessage(
         {
           type: 'export-psd-ok',
@@ -106,7 +136,13 @@ workerScope.onmessage = (event: MessageEvent<PsdWorkerRequest>) => {
         [psdBytes],
       );
     } else if (req.type === 'export-png') {
-      const png = exportFullResPngRgbaCore(req);
+      const rawBuffer = await readBlobToArrayBuffer(req.file);
+      const png = exportFullResPngRgbaCore({
+        rawBuffer,
+        gradientMaps: req.gradientMaps,
+        visibilityOverrides: req.visibilityOverrides,
+        backgroundColor: req.backgroundColor,
+      });
       workerScope.postMessage(
         {
           type: 'export-png-ok',
