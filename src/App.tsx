@@ -19,7 +19,6 @@ import {
 import type {
   ColorCardImage,
   ColorPart,
-  GradientMapConfig,
   GradientRampDirection,
   IgnoredRegion,
   MissingColorCluster,
@@ -38,6 +37,7 @@ import {
   saveRampDirection,
   saveVisionConfig,
 } from './state/settingsStorage.ts';
+import { useStudioHistory, type EditOptions } from './state/useStudioHistory.ts';
 import { AiSettingsModal } from './ui/components/AiSettingsModal.tsx';
 import {
   ColorCardPanel,
@@ -66,24 +66,30 @@ export function App() {
     loadRampDirection(),
   );
 
-  // Analysis & Palette state
-  const [parts, setParts] = useState<ColorPart[]>([]);
-  const [missingColors, setMissingColors] = useState<MissingColorCluster[]>([]);
-  const [ignoredRegions, setIgnoredRegions] = useState<IgnoredRegion[]>([]);
-  const [globalNotes, setGlobalNotes] = useState('');
+  // Unified Undo / Redo creative workspace history
+  const history = useStudioHistory();
+  const {
+    parts,
+    missingColors,
+    ignoredRegions,
+    globalNotes,
+    gradientMaps,
+    visibilityOverrides,
+  } = history.present;
+
+  // Ephemeral selection & tool UI state (not polled into undo snapshots)
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [highlightedMissingId, setHighlightedMissingId] = useState<string | null>(null);
-
-  // Layer & Gradient Map state
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
-  const [gradientMaps, setGradientMaps] = useState<Record<string, GradientMapConfig>>({});
-  const [visibilityOverrides, setVisibilityOverrides] = useState<Record<string, boolean>>({});
   const [activeStopId, setActiveStopId] = useState<string | null>(null);
   const [eyedropperIntent, setEyedropperIntent] = useState<EyedropperIntent>({ mode: 'idle' });
 
-  // UI & async statuses
+  // Async & modal statuses
   const [isParsingPsd, setIsParsingPsd] = useState(false);
-  const [parseProgress, setParseProgress] = useState<{ readonly completed: number; readonly total: number } | null>(null);
+  const [parseProgress, setParseProgress] = useState<{
+    readonly completed: number;
+    readonly total: number;
+  } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isExporting, setIsExporting] = useState<'psd' | 'png' | 'swatches' | null>(null);
   const [aiModalOpen, setAiModalOpen] = useState(false);
@@ -100,6 +106,56 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, durationMs);
   }, []);
+
+  // Undo / Redo handlers with concise toast feedback
+  const handleUndo = useCallback(() => {
+    const label = history.undo();
+    if (label) {
+      pushToast(`已撤回：${label}`, 2200);
+    }
+  }, [history, pushToast]);
+
+  const handleRedo = useCallback(() => {
+    const label = history.redo();
+    if (label) {
+      pushToast(`已重做：${label}`, 2200);
+    }
+  }, [history, pushToast]);
+
+  // Global keyboard shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Ctrl+Y)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+
+      // Do not hijack native text undo while actively typing inside text inputs / textareas
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'TEXTAREA') return;
+        if (tag === 'INPUT') {
+          const inputType = (target as HTMLInputElement).type;
+          if (inputType === 'text' || inputType === 'url' || inputType === 'password' || inputType === 'search') {
+            return;
+          }
+        }
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (history.canUndo) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+        if (history.canRedo) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [history.canUndo, history.canRedo, handleUndo, handleRedo]);
 
   // Clean up colorCard ObjectURL on unmount or swap
   useEffect(() => {
@@ -136,23 +192,25 @@ export function App() {
 
       const doc = outcome.doc;
       setPsdDoc(doc);
-      setGradientMaps({});
-      setVisibilityOverrides({});
 
-      // Auto-select first paintable layer (prefer hair/front layer if present)
+      // Reset undo stack cleanly for the new PSD while preserving any already-analyzed color card parts
+      history.resetHistory({
+        parts: history.present.parts.map((part) => ({
+          ...part,
+          mappedLayerIds: suggestPsdLayersForPart(part, doc.layers),
+        })),
+        missingColors: history.present.missingColors,
+        ignoredRegions: history.present.ignoredRegions,
+        globalNotes: history.present.globalNotes,
+        gradientMaps: {},
+        visibilityOverrides: {},
+      });
+
       const firstLeaf =
         doc.layers.find((l) => !l.isGroup && l.hasPixels && /前发|头发|hair/i.test(l.name)) ??
         doc.layers.find((l) => !l.isGroup && l.hasPixels) ??
         null;
       setSelectedLayerId(firstLeaf?.id ?? null);
-
-      // If parts were already analyzed before PSD was loaded, auto-pair them immediately!
-      setParts((prevParts) =>
-        prevParts.map((part) => ({
-          ...part,
-          mappedLayerIds: suggestPsdLayersForPart(part, doc.layers),
-        })),
-      );
 
       const sizeMb = (doc.fileSizeBytes / (1024 * 1024)).toFixed(1);
       pushToast(
@@ -160,7 +218,7 @@ export function App() {
       );
       return doc;
     },
-    [pushToast],
+    [history, pushToast],
   );
 
   const handleImportPsdFile = useCallback(
@@ -199,7 +257,12 @@ export function App() {
 
   // === Run Effect-TS Master Analysis Pipeline ===
   const runAnalysisFor = useCallback(
-    async (card: ColorCardImage, doc: PsdDocumentModel | null, cfg: VisionProviderConfig) => {
+    async (
+      card: ColorCardImage,
+      doc: PsdDocumentModel | null,
+      cfg: VisionProviderConfig,
+      options?: { readonly recordInHistory?: boolean },
+    ) => {
       setIsAnalyzing(true);
       const result = await Effect.runPromise(
         runColorCardAnalysisPipeline({
@@ -211,10 +274,20 @@ export function App() {
       );
       setIsAnalyzing(false);
 
-      setParts([...result.parts]);
-      setMissingColors([...result.missingColors]);
-      setIgnoredRegions([...result.ignoredRegions]);
-      setGlobalNotes(result.globalNotes);
+      const applyNext = (prev: typeof history.present) => ({
+        ...prev,
+        parts: [...result.parts],
+        missingColors: [...result.missingColors],
+        ignoredRegions: [...result.ignoredRegions],
+        globalNotes: result.globalNotes,
+      });
+
+      if (options?.recordInHistory === false) {
+        history.resetHistory(applyNext(history.present));
+      } else {
+        history.applyEdit('智能识色配对', applyNext);
+      }
+
       setSelectedPartId(result.parts[0]?.id ?? null);
       setHighlightedMissingId(null);
 
@@ -230,12 +303,12 @@ export function App() {
         `${engineTag}完成：识别 ${result.parts.length} 个部位、屏蔽 ${result.ignoredRegions.length} 处废色、防漏检出 ${result.missingColors.length} 处疑似遗漏色 (${result.elapsedMs}ms)`,
       );
     },
-    [pushToast],
+    [history, pushToast],
   );
 
   const handleRunAnalysis = useCallback(async () => {
     if (!colorCard) return;
-    await runAnalysisFor(colorCard, psdDoc, visionConfig);
+    await runAnalysisFor(colorCard, psdDoc, visionConfig, { recordInHistory: true });
   }, [colorCard, psdDoc, visionConfig, runAnalysisFor]);
 
   // === One-Click Built-in Demo Workspace ===
@@ -247,50 +320,71 @@ export function App() {
       const demoCard = await generateDemoColorCardBlob();
       const card = await loadColorCardFromBlob(demoCard.blob, demoCard.fileName);
       if (card) {
-        await runAnalysisFor(card, doc, visionConfig);
+        await runAnalysisFor(card, doc, visionConfig, { recordInHistory: false });
       }
     } catch (err) {
       pushToast(`载入示例工程失败：${err instanceof Error ? err.message : String(err)}`, 6000);
     }
   }, [loadPsdFromBlob, loadColorCardFromBlob, runAnalysisFor, visionConfig, pushToast]);
 
-  // === Palette & Eyedropper Actions ===
-  const handleUpdatePart = useCallback((partId: string, patch: Partial<ColorPart>) => {
-    setParts((prev) => prev.map((p) => (p.id === partId ? { ...p, ...patch } : p)));
-  }, []);
+  // === Palette & Eyedropper Actions (all wired into Undo/Redo!) ===
+  const handleUpdatePart = useCallback(
+    (partId: string, patch: Partial<ColorPart>, label: string, options?: EditOptions) => {
+      history.applyEdit(
+        label,
+        (prev) => ({
+          ...prev,
+          parts: prev.parts.map((p) => (p.id === partId ? { ...p, ...patch } : p)),
+        }),
+        options,
+      );
+    },
+    [history],
+  );
 
-  const handleDeletePart = useCallback((partId: string) => {
-    setParts((prev) => prev.filter((p) => p.id !== partId));
-    setSelectedPartId((cur) => (cur === partId ? null : cur));
-  }, []);
+  const handleDeletePart = useCallback(
+    (partId: string) => {
+      const target = parts.find((p) => p.id === partId);
+      history.applyEdit(`删除部位「${target?.label ?? ''}」`, (prev) => ({
+        ...prev,
+        parts: prev.parts.filter((p) => p.id !== partId),
+      }));
+      setSelectedPartId((cur) => (cur === partId ? null : cur));
+    },
+    [history, parts],
+  );
 
-  const handleRemoveColorFromPart = useCallback((partId: string, colorIdx: number) => {
-    setParts((prev) =>
-      prev.map((p) => {
-        if (p.id !== partId || p.colors.length <= 1) return p;
-        return { ...p, colors: p.colors.filter((_, i) => i !== colorIdx) };
-      }),
-    );
-  }, []);
+  const handleRemoveColorFromPart = useCallback(
+    (partId: string, colorIdx: number) => {
+      history.applyEdit('移除部位色块', (prev) => ({
+        ...prev,
+        parts: prev.parts.map((p) => {
+          if (p.id !== partId || p.colors.length <= 1) return p;
+          return { ...p, colors: p.colors.filter((_, i) => i !== colorIdx) };
+        }),
+      }));
+    },
+    [history],
+  );
 
   const handleApplyPartToMappedLayers = useCallback(
     (part: ColorPart) => {
       if (part.mappedLayerIds.length === 0 || part.colors.length === 0) return;
-      setGradientMaps((prev) => {
-        const next = { ...prev };
+      history.applyEdit(`套用「${part.label}」渐变`, (prev) => {
+        const nextMaps = { ...prev.gradientMaps };
         for (const layerId of part.mappedLayerIds) {
-          next[layerId] = synthesizeGradientMapFromColors(part.colors, {
-            style: prev[layerId]?.presetStyle ?? 'natural',
+          nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
+            style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
-            existingStrength: prev[layerId]?.strength ?? 1,
+            existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
           });
         }
-        return next;
+        return { ...prev, gradientMaps: nextMaps };
       });
       setSelectedLayerId(part.mappedLayerIds[0]);
       pushToast(`已将「${part.label}」渐变映射套用到 ${part.mappedLayerIds.length} 个 PSD 图层`);
     },
-    [pushToast],
+    [history, pushToast],
   );
 
   const handleBatchApplyAllMapped = useCallback(() => {
@@ -301,22 +395,24 @@ export function App() {
         appliedLayerIds.add(layerId);
       }
     }
-    setGradientMaps((prev) => {
-      const next = { ...prev };
-      for (const part of parts) {
+    if (appliedLayerIds.size === 0) return;
+
+    history.applyEdit('一键套用全部渐变', (prev) => {
+      const nextMaps = { ...prev.gradientMaps };
+      for (const part of prev.parts) {
         if (part.mappedLayerIds.length === 0 || part.colors.length === 0) continue;
         for (const layerId of part.mappedLayerIds) {
-          next[layerId] = synthesizeGradientMapFromColors(part.colors, {
-            style: prev[layerId]?.presetStyle ?? 'natural',
+          nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
+            style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
-            existingStrength: prev[layerId]?.strength ?? 1,
+            existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
           });
         }
       }
-      return next;
+      return { ...prev, gradientMaps: nextMaps };
     });
     pushToast(`一键套用完成：已为 ${appliedLayerIds.size} 个 PSD 图层生成并启用渐变映射`);
-  }, [parts, pushToast]);
+  }, [history, parts, pushToast]);
 
   const handlePromoteMissingToPart = useCallback(
     (cluster: MissingColorCluster) => {
@@ -353,20 +449,22 @@ export function App() {
         confidence: 0.9,
         source: 'rescued',
       };
-      setParts((prev) => [...prev, newPart]);
-      setMissingColors((prev) => prev.filter((m) => m.id !== cluster.id));
+      history.applyEdit(`收录遗漏色 ${cluster.hex}`, (prev) => ({
+        ...prev,
+        parts: [...prev.parts, newPart],
+        missingColors: prev.missingColors.filter((m) => m.id !== cluster.id),
+      }));
       setSelectedPartId(newPart.id);
       setHighlightedMissingId(null);
       pushToast(`已收录遗漏色 ${cluster.hex} 为「${newPart.label}」`);
     },
-    [psdDoc, pushToast],
+    [history, psdDoc, pushToast],
   );
 
   const handleRescueWasteRegion = useCallback(
     (region: IgnoredRegion) => {
       if (!colorCard) return;
       const nextIgnored = ignoredRegions.filter((ig) => ig.id !== region.id);
-      setIgnoredRegions(nextIgnored);
       const bg = detectBackgroundProfile(colorCard.imageData);
       const sampled = sampleColorsFromRegion(
         colorCard.imageData,
@@ -382,43 +480,53 @@ export function App() {
         region.sampleHex ? [region.sampleHex] : [],
         3,
       );
-      if (sampled.length > 0) {
-        const rescued: ColorPart = {
-          id: `unmasked_${Date.now().toString(36)}`,
-          category: 'other',
-          subPart: '其他部件',
-          label: `恢复色块 (${region.kind})`,
-          notes: `从屏蔽区恢复：${region.reason}`,
-          region: region.region,
-          anchor: sampled[0].point ?? {
-            x: region.region.x + region.region.width / 2,
-            y: region.region.y + region.region.height / 2,
-          },
-          colors: sampled,
-          mappedLayerIds: [],
-          confidence: 0.85,
-          source: 'rescued',
-        };
-        setParts((prev) => [...prev, rescued]);
+      const rescued: ColorPart | null =
+        sampled.length > 0
+          ? {
+              id: `unmasked_${Date.now().toString(36)}`,
+              category: 'other',
+              subPart: '其他部件',
+              label: `恢复色块 (${region.kind})`,
+              notes: `从屏蔽区恢复：${region.reason}`,
+              region: region.region,
+              anchor: sampled[0].point ?? {
+                x: region.region.x + region.region.width / 2,
+                y: region.region.y + region.region.height / 2,
+              },
+              colors: sampled,
+              mappedLayerIds: [],
+              confidence: 0.85,
+              source: 'rescued',
+            }
+          : null;
+
+      history.applyEdit('恢复废色屏蔽区域', (prev) => ({
+        ...prev,
+        ignoredRegions: prev.ignoredRegions.filter((ig) => ig.id !== region.id),
+        parts: rescued ? [...prev.parts, rescued] : prev.parts,
+      }));
+      if (rescued) {
         setSelectedPartId(rescued.id);
       }
       pushToast(`已解除「${region.reason}」的废色屏蔽并提取色块`);
     },
-    [colorCard, ignoredRegions, pushToast],
+    [colorCard, ignoredRegions, history, pushToast],
   );
 
   const handleClickSwatch = useCallback(
     (hex: string) => {
-      // If user has an active Gradient Stop selected on a PSD layer, clicking a swatch fills that stop!
       if (selectedLayerId && activeStopId && gradientMaps[selectedLayerId]) {
-        setGradientMaps((prev) => {
-          const cur = prev[selectedLayerId];
+        history.applyEdit('填入色卡色块到渐变节点', (prev) => {
+          const cur = prev.gradientMaps[selectedLayerId];
           if (!cur) return prev;
           return {
             ...prev,
-            [selectedLayerId]: {
-              ...cur,
-              stops: cur.stops.map((s) => (s.id === activeStopId ? { ...s, hex } : s)),
+            gradientMaps: {
+              ...prev.gradientMaps,
+              [selectedLayerId]: {
+                ...cur,
+                stops: cur.stops.map((s) => (s.id === activeStopId ? { ...s, hex } : s)),
+              },
             },
           };
         });
@@ -431,7 +539,7 @@ export function App() {
       }
       pushToast(`已复制色号 ${hex}`);
     },
-    [selectedLayerId, activeStopId, gradientMaps, pushToast],
+    [selectedLayerId, activeStopId, gradientMaps, history, pushToast],
   );
 
   const handleCardSampleComplete = useCallback(
@@ -444,14 +552,17 @@ export function App() {
       if (eyedropperIntent.mode === 'pick-gradient-stop') {
         const stopId = eyedropperIntent.stopId;
         if (selectedLayerId && gradientMaps[selectedLayerId]) {
-          setGradientMaps((prev) => {
-            const cur = prev[selectedLayerId];
+          history.applyEdit('从色卡吸色到渐变节点', (prev) => {
+            const cur = prev.gradientMaps[selectedLayerId];
             if (!cur) return prev;
             return {
               ...prev,
-              [selectedLayerId]: {
-                ...cur,
-                stops: cur.stops.map((s) => (s.id === stopId ? { ...s, hex } : s)),
+              gradientMaps: {
+                ...prev.gradientMaps,
+                [selectedLayerId]: {
+                  ...cur,
+                  stops: cur.stops.map((s) => (s.id === stopId ? { ...s, hex } : s)),
+                },
               },
             };
           });
@@ -473,13 +584,14 @@ export function App() {
           weight: 0.25,
           role: 'accent',
         };
-        setParts((prev) =>
-          prev.map((p) => {
+        history.applyEdit(`补采颜色到「${eyedropperIntent.label}」`, (prev) => ({
+          ...prev,
+          parts: prev.parts.map((p) => {
             if (p.id !== targetId) return p;
             const nextColors = [...p.colors, added].sort((a, b) => a.lightness - b.lightness);
             return { ...p, colors: nextColors };
           }),
-        );
+        }));
         pushToast(`已补采 ${hex} 到「${eyedropperIntent.label}」`);
         setEyedropperIntent({ mode: 'idle' });
         return;
@@ -515,13 +627,16 @@ export function App() {
           confidence: 1,
           source: 'manual',
         };
-        setParts((prev) => [...prev, newPart]);
+        history.applyEdit('吸色新建部位', (prev) => ({
+          ...prev,
+          parts: [...prev.parts, newPart],
+        }));
         setSelectedPartId(newPart.id);
         pushToast(`已新增自定义吸色部位（${hex}）`);
         setEyedropperIntent({ mode: 'idle' });
       }
     },
-    [eyedropperIntent, selectedLayerId, gradientMaps, parts.length, pushToast],
+    [eyedropperIntent, selectedLayerId, gradientMaps, parts.length, history, pushToast],
   );
 
   // === Export Handlers (Full-Res PSD, Full-Res PNG, Procreate .swatches) ===
@@ -542,7 +657,7 @@ export function App() {
       );
       setIsExporting(null);
       if (!outcome.ok) {
-        pushToast(outcome.message);
+        pushToast(outcome.message, 6000);
         return;
       }
       const outName = `${stripFileExt(psdDoc.fileName)}_换色.psd`;
@@ -569,7 +684,7 @@ export function App() {
       );
       setIsExporting(null);
       if (!outcome.ok) {
-        pushToast(outcome.message);
+        pushToast(outcome.message, 6000);
         return;
       }
       const outName = `${stripFileExt(psdDoc.fileName)}_换色.png`;
@@ -605,6 +720,12 @@ export function App() {
         isAnalyzing={isAnalyzing}
         visionConfig={visionConfig}
         activeMapCount={activeMapCount}
+        canUndo={history.canUndo}
+        canRedo={history.canRedo}
+        undoLabel={history.undoLabel}
+        redoLabel={history.redoLabel}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onImportPsd={handleImportPsdFile}
         onImportCard={handleImportCardFile}
         onLoadDemo={handleLoadDemo}
@@ -646,7 +767,13 @@ export function App() {
             highlightedMissingId={highlightedMissingId}
             hasActiveStopToFill={Boolean(selectedLayerId && activeStopId && gradientMaps[selectedLayerId])}
             rampDirection={rampDirection}
-            onChangeGlobalNotes={setGlobalNotes}
+            onChangeGlobalNotes={(nextNotes) =>
+              history.applyEdit(
+                '编辑整体备注',
+                (prev) => ({ ...prev, globalNotes: nextNotes }),
+                { coalesceKey: 'global-notes', coalesceMs: 900 },
+              )
+            }
             onSelectPart={(partId) => {
               setSelectedPartId(partId);
               const found = parts.find((p) => p.id === partId);
@@ -710,20 +837,30 @@ export function App() {
             );
           }}
           onSelectLayer={setSelectedLayerId}
-          onToggleLayerVisibility={(layerId, nextVis) =>
-            setVisibilityOverrides((prev) => ({ ...prev, [layerId]: nextVis }))
-          }
-          onUpdateGradientMap={(layerId, next) => {
-            setGradientMaps((prev) => {
-              const copy = { ...prev };
-              if (next === null) {
-                delete copy[layerId];
-              } else {
-                copy[layerId] = next;
-              }
-              return copy;
-            });
+          onToggleLayerVisibility={(layerId, nextVis) => {
+            const layerName = psdDoc?.layers.find((l) => l.id === layerId)?.name ?? '图层';
+            history.applyEdit(`${nextVis ? '显示' : '隐藏'}「${layerName}」`, (prev) => ({
+              ...prev,
+              visibilityOverrides: { ...prev.visibilityOverrides, [layerId]: nextVis },
+            }));
           }}
+          onUpdateGradientMap={(layerId, next, label, options) => {
+            history.applyEdit(
+              label,
+              (prev) => {
+                const copy = { ...prev.gradientMaps };
+                if (next === null) {
+                  delete copy[layerId];
+                } else {
+                  copy[layerId] = next;
+                }
+                return { ...prev, gradientMaps: copy };
+              },
+              options,
+            );
+          }}
+          onBeginHistoryTransaction={history.beginTransaction}
+          onCommitHistoryTransaction={history.commitTransaction}
           onSetActiveStopId={setActiveStopId}
           onRequestPickStopFromCard={(stopId) => {
             if (!colorCard) {

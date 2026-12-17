@@ -23,6 +23,7 @@ import {
   type PartCategory,
   type PsdLayerNode,
 } from '../../core/types.ts';
+import type { EditOptions } from '../../state/useStudioHistory.ts';
 
 interface PalettePanelProps {
   readonly parts: readonly ColorPart[];
@@ -36,7 +37,12 @@ interface PalettePanelProps {
   readonly rampDirection: GradientRampDirection;
   readonly onChangeGlobalNotes: (notes: string) => void;
   readonly onSelectPart: (partId: string) => void;
-  readonly onUpdatePart: (partId: string, patch: Partial<ColorPart>) => void;
+  readonly onUpdatePart: (
+    partId: string,
+    patch: Partial<ColorPart>,
+    label: string,
+    options?: EditOptions,
+  ) => void;
   readonly onDeletePart: (partId: string) => void;
   readonly onRemoveColorFromPart: (partId: string, hexIndex: number) => void;
   readonly onStartAddColorEyedropper: (partId: string, label: string) => void;
@@ -260,7 +266,10 @@ export function PalettePanel({
                           aria-label="部位名称"
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) =>
-                            onUpdatePart(part.id, { label: e.target.value })
+                            onUpdatePart(part.id, { label: e.target.value }, '修改部位名称', {
+                              coalesceKey: `part-label:${part.id}`,
+                              coalesceMs: 900,
+                            })
                           }
                         />
                         <select
@@ -269,7 +278,7 @@ export function PalettePanel({
                           aria-label="细分部位"
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) =>
-                            onUpdatePart(part.id, { subPart: e.target.value })
+                            onUpdatePart(part.id, { subPart: e.target.value }, '修改细分部位')
                           }
                         >
                           {!CATEGORY_METADATA[part.category].subParts.includes(part.subPart) && (
@@ -349,7 +358,10 @@ export function PalettePanel({
                         placeholder="添加部位备注（如：发尾偏酒红 / 暗部压深）…"
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) =>
-                          onUpdatePart(part.id, { notes: e.target.value })
+                          onUpdatePart(part.id, { notes: e.target.value }, '编辑部位备注', {
+                            coalesceKey: `part-note:${part.id}`,
+                            coalesceMs: 900,
+                          })
                         }
                       />
 
@@ -361,9 +373,11 @@ export function PalettePanel({
                           aria-label="绑定 PSD 图层"
                           onChange={(e) => {
                             const val = e.target.value;
-                            onUpdatePart(part.id, {
-                              mappedLayerIds: val ? [val] : [],
-                            });
+                            onUpdatePart(
+                              part.id,
+                              { mappedLayerIds: val ? [val] : [] },
+                              '更改 PSD 图层绑定',
+                            );
                           }}
                         >
                           <option value="">

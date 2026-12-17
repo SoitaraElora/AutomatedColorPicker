@@ -3,8 +3,10 @@ import {
   FileImage,
   FolderInput,
   Loader2,
+  Redo2,
   Settings2,
   Sparkles,
+  Undo2,
   Wand2,
 } from 'lucide-react';
 import { useRef } from 'react';
@@ -19,6 +21,12 @@ interface TopBarProps {
   readonly isAnalyzing: boolean;
   readonly visionConfig: VisionProviderConfig;
   readonly activeMapCount: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly undoLabel: string | null;
+  readonly redoLabel: string | null;
+  readonly onUndo: () => void;
+  readonly onRedo: () => void;
   readonly onImportPsd: (file: File) => void;
   readonly onImportCard: (file: File) => void;
   readonly onLoadDemo: () => void;
@@ -35,6 +43,12 @@ export function TopBar({
   isAnalyzing,
   visionConfig,
   activeMapCount,
+  canUndo,
+  canRedo,
+  undoLabel,
+  redoLabel,
+  onUndo,
+  onRedo,
   onImportPsd,
   onImportCard,
   onLoadDemo,
@@ -140,6 +154,46 @@ export function TopBar({
       </div>
 
       <div className="topbar-center">
+        <div
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            padding: 2,
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-panel)',
+            border: '1px solid var(--border-hairline)',
+          }}
+          role="group"
+          aria-label="撤回与重做"
+        >
+          <button
+            id="btn-undo"
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '0 8px' }}
+            disabled={!canUndo}
+            onClick={onUndo}
+            title={undoLabel ? `撤回：${undoLabel} (⌘Z / Ctrl+Z)` : '撤回 (⌘Z / Ctrl+Z)'}
+            aria-label={undoLabel ? `撤回：${undoLabel}` : '撤回'}
+          >
+            <Undo2 size={14} />
+            <span className="hide-compact">撤回</span>
+          </button>
+          <button
+            id="btn-redo"
+            type="button"
+            className="btn btn-icon-sm btn-ghost"
+            style={{ width: 28, height: 28 }}
+            disabled={!canRedo}
+            onClick={onRedo}
+            title={redoLabel ? `重做：${redoLabel} (⇧⌘Z / Ctrl+Shift+Z)` : '重做 (⇧⌘Z / Ctrl+Shift+Z)'}
+            aria-label={redoLabel ? `重做：${redoLabel}` : '重做'}
+          >
+            <Redo2 size={14} />
+          </button>
+        </div>
+
         <button
           id="btn-analyze-card"
           type="button"

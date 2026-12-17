@@ -28,6 +28,7 @@ import type {
   GrayscaleMode,
   PsdDocumentModel,
 } from '../../core/types.ts';
+import type { EditOptions } from '../../state/useStudioHistory.ts';
 
 interface LayerGradientPanelProps {
   readonly doc: PsdDocumentModel | null;
@@ -41,7 +42,14 @@ interface LayerGradientPanelProps {
   readonly onToggleRampDirection: () => void;
   readonly onSelectLayer: (layerId: string) => void;
   readonly onToggleLayerVisibility: (layerId: string, nextVisible: boolean) => void;
-  readonly onUpdateGradientMap: (layerId: string, next: GradientMapConfig | null) => void;
+  readonly onUpdateGradientMap: (
+    layerId: string,
+    next: GradientMapConfig | null,
+    label: string,
+    options?: EditOptions,
+  ) => void;
+  readonly onBeginHistoryTransaction: (label: string) => void;
+  readonly onCommitHistoryTransaction: () => void;
   readonly onSetActiveStopId: (stopId: string | null) => void;
   readonly onRequestPickStopFromCard: (stopId: string) => void;
 }
@@ -66,6 +74,8 @@ export function LayerGradientPanel({
   onSelectLayer,
   onToggleLayerVisibility,
   onUpdateGradientMap,
+  onBeginHistoryTransaction,
+  onCommitHistoryTransaction,
   onSetActiveStopId,
   onRequestPickStopFromCard,
 }: LayerGradientPanelProps) {
@@ -91,7 +101,11 @@ export function LayerGradientPanel({
   const hexInputValue =
     activeStop && hexEdit?.stopId === activeStop.id ? hexEdit.value : (activeStop?.hex ?? '');
 
-  const updateCurrentMap = (updater: (prev: GradientMapConfig) => GradientMapConfig) => {
+  const updateCurrentMap = (
+    label: string,
+    updater: (prev: GradientMapConfig) => GradientMapConfig,
+    options?: EditOptions,
+  ) => {
     if (!selectedLayer || selectedLayer.isGroup) return;
     const base: GradientMapConfig = activeConfig ?? {
       enabled: true,
@@ -105,7 +119,7 @@ export function LayerGradientPanel({
       strength: 1,
       preserveLuminance: false,
     };
-    onUpdateGradientMap(selectedLayer.id, updater(base));
+    onUpdateGradientMap(selectedLayer.id, updater(base), label, options);
   };
 
   const clientXToLuminancePos = (clientX: number, rect: DOMRect): number => {
@@ -123,12 +137,13 @@ export function LayerGradientPanel({
     const bar = rampBarRef.current;
     if (!bar || !activeConfig) return;
 
+    onBeginHistoryTransaction('拖动渐变节点');
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = bar.getBoundingClientRect();
 
     const moveTo = (clientX: number) => {
       const pos = clientXToLuminancePos(clientX, rect);
-      updateCurrentMap((prev) => ({
+      updateCurrentMap('拖动渐变节点', (prev) => ({
         ...prev,
         stops: sortStops(
           prev.stops.map((s) => (s.id === stop.id ? { ...s, position: Number(pos.toFixed(3)) } : s)),
@@ -140,9 +155,12 @@ export function LayerGradientPanel({
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      onCommitHistoryTransaction();
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const handleRampBarClick = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -152,7 +170,7 @@ export function LayerGradientPanel({
     const pos = clientXToLuminancePos(e.clientX, rect);
     const newId = createStopId();
     const seedHex = activeStop?.hex ?? '#B86A78';
-    updateCurrentMap((prev) => ({
+    updateCurrentMap('添加渐变节点', (prev) => ({
       ...prev,
       enabled: true,
       stops: sortStops([...prev.stops, { id: newId, position: Number(pos.toFixed(3)), hex: seedHex }]),
@@ -160,14 +178,14 @@ export function LayerGradientPanel({
     onSetActiveStopId(newId);
   };
 
-  const applyPartPreset = (part: ColorPart, style: GradientPresetStyle) => {
+  const applyPartPreset = (part: ColorPart, style: GradientPresetStyle, label: string) => {
     if (!selectedLayer || selectedLayer.isGroup) return;
     const next = synthesizeGradientMapFromColors(part.colors, {
       style,
       sourcePartId: part.id,
       existingStrength: activeConfig?.strength ?? 1,
     });
-    onUpdateGradientMap(selectedLayer.id, next);
+    onUpdateGradientMap(selectedLayer.id, next, label);
     onSetActiveStopId(next.stops[Math.floor(next.stops.length / 2)]?.id ?? null);
   };
 
@@ -259,7 +277,15 @@ export function LayerGradientPanel({
 
       {/* Gradient Map Editor for Selected Layer */}
       <div className="gradient-editor-panel">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            flexWrap: 'wrap',
+          }}
+        >
           <div className="pane-title">
             <span>渐变映射</span>
             <button
@@ -279,7 +305,10 @@ export function LayerGradientPanel({
                 type="button"
                 className={`btn btn-sm ${activeConfig.enabled ? 'btn-active' : 'btn-ghost'}`}
                 onClick={() =>
-                  updateCurrentMap((prev) => ({ ...prev, enabled: !prev.enabled }))
+                  updateCurrentMap('切换渐变映射开关', (prev) => ({
+                    ...prev,
+                    enabled: !prev.enabled,
+                  }))
                 }
               >
                 {activeConfig.enabled ? '已开启' : '已关闭'}
@@ -287,7 +316,7 @@ export function LayerGradientPanel({
               <button
                 type="button"
                 className="btn btn-icon-sm btn-ghost"
-                onClick={() => onUpdateGradientMap(selectedLayer.id, null)}
+                onClick={() => onUpdateGradientMap(selectedLayer.id, null, '清除图层渐变映射')}
                 title="重置清除该图层的渐变映射"
               >
                 <RotateCcw size={13} />
@@ -310,7 +339,13 @@ export function LayerGradientPanel({
                 aria-label="从色卡部位快速填充渐变"
                 onChange={(e) => {
                   const p = parts.find((item) => item.id === e.target.value);
-                  if (p) applyPartPreset(p, activeConfig?.presetStyle ?? 'natural');
+                  if (p) {
+                    applyPartPreset(
+                      p,
+                      activeConfig?.presetStyle ?? 'natural',
+                      `套用「${p.label}」渐变`,
+                    );
+                  }
                 }}
               >
                 <option value="">
@@ -327,9 +362,10 @@ export function LayerGradientPanel({
 
               {!activeConfig && (
                 <button
+                  id="btn-new-gradient"
                   type="button"
                   className="btn btn-sm btn-accent"
-                  onClick={() => updateCurrentMap((prev) => prev)}
+                  onClick={() => updateCurrentMap('新建渐变映射', (prev) => prev)}
                 >
                   <Plus size={12} />
                   <span>新建</span>
@@ -347,7 +383,7 @@ export function LayerGradientPanel({
                         key={opt.id}
                         type="button"
                         className={`seg-btn ${activeConfig.presetStyle === opt.id ? 'active' : ''}`}
-                        onClick={() => applyPartPreset(boundPart, opt.id)}
+                        onClick={() => applyPartPreset(boundPart, opt.id, `切换「${opt.label}」预设`)}
                       >
                         {opt.label}
                       </button>
@@ -411,12 +447,19 @@ export function LayerGradientPanel({
                       onChange={(e) => {
                         const val = e.target.value.toUpperCase();
                         setHexEdit(null);
-                        updateCurrentMap((prev) => ({
-                          ...prev,
-                          stops: prev.stops.map((s) =>
-                            s.id === activeStop.id ? { ...s, hex: val } : s,
-                          ),
-                        }));
+                        updateCurrentMap(
+                          '修改渐变节点颜色',
+                          (prev) => ({
+                            ...prev,
+                            stops: prev.stops.map((s) =>
+                              s.id === activeStop.id ? { ...s, hex: val } : s,
+                            ),
+                          }),
+                          {
+                            coalesceKey: `color:${selectedLayer.id}:${activeStop.id}`,
+                            coalesceMs: 900,
+                          },
+                        );
                       }}
                     />
 
@@ -431,7 +474,7 @@ export function LayerGradientPanel({
                         if (/^#[0-9a-fA-F]{6}$/.test(v.trim())) {
                           const normalized = v.trim().toUpperCase();
                           setHexEdit(null);
-                          updateCurrentMap((prev) => ({
+                          updateCurrentMap('修改渐变节点色号', (prev) => ({
                             ...prev,
                             stops: prev.stops.map((s) =>
                               s.id === activeStop.id ? { ...s, hex: normalized } : s,
@@ -456,7 +499,7 @@ export function LayerGradientPanel({
                       type="button"
                       className="btn btn-icon-sm btn-ghost"
                       onClick={() =>
-                        updateCurrentMap((prev) => ({
+                        updateCurrentMap('反转渐变方向', (prev) => ({
                           ...prev,
                           stops: sortStops(
                             prev.stops.map((s) => ({
@@ -477,7 +520,7 @@ export function LayerGradientPanel({
                       disabled={sortedStops.length <= 2}
                       onClick={() => {
                         if (sortedStops.length <= 2) return;
-                        updateCurrentMap((prev) => ({
+                        updateCurrentMap('删除渐变节点', (prev) => ({
                           ...prev,
                           stops: prev.stops.filter((s) => s.id !== activeStop.id),
                         }));
@@ -489,23 +532,35 @@ export function LayerGradientPanel({
                   </div>
                 )}
 
-                {/* Blend Strength */}
+                {/* Blend Strength Slider with Gesture Transaction + Coalescing */}
                 <div className="slider-field">
                   <div className="slider-head">
                     <span>映射混合强度</span>
                     <span className="pane-meta">{Math.round(activeConfig.strength * 100)}%</span>
                   </div>
                   <input
+                    id="input-gradient-strength"
                     type="range"
                     className="studio-range"
                     min={0}
                     max={100}
                     value={Math.round(activeConfig.strength * 100)}
+                    onPointerDown={() => onBeginHistoryTransaction('调节映射混合强度')}
+                    onPointerUp={() => onCommitHistoryTransaction()}
+                    onPointerCancel={() => onCommitHistoryTransaction()}
+                    onBlur={() => onCommitHistoryTransaction()}
                     onChange={(e) =>
-                      updateCurrentMap((prev) => ({
-                        ...prev,
-                        strength: Number(e.target.value) / 100,
-                      }))
+                      updateCurrentMap(
+                        '调节映射混合强度',
+                        (prev) => ({
+                          ...prev,
+                          strength: Number(e.target.value) / 100,
+                        }),
+                        {
+                          coalesceKey: `strength:${selectedLayer.id}`,
+                          coalesceMs: 700,
+                        },
+                      )
                     }
                   />
                 </div>
@@ -524,7 +579,10 @@ export function LayerGradientPanel({
                         type="button"
                         className={`seg-btn ${activeConfig.interpolation === id ? 'active' : ''}`}
                         onClick={() =>
-                          updateCurrentMap((prev) => ({ ...prev, interpolation: id }))
+                          updateCurrentMap(`切换 ${label} 插值`, (prev) => ({
+                            ...prev,
+                            interpolation: id,
+                          }))
                         }
                       >
                         {label}
@@ -537,7 +595,7 @@ export function LayerGradientPanel({
                     value={activeConfig.grayscaleMode}
                     aria-label="明度映射算法"
                     onChange={(e) =>
-                      updateCurrentMap((prev) => ({
+                      updateCurrentMap('切换明度映射算法', (prev) => ({
                         ...prev,
                         grayscaleMode: e.target.value as GrayscaleMode,
                       }))
@@ -555,7 +613,7 @@ export function LayerGradientPanel({
                     type="checkbox"
                     checked={activeConfig.preserveLuminance}
                     onChange={(e) =>
-                      updateCurrentMap((prev) => ({
+                      updateCurrentMap('切换保持原明度层次', (prev) => ({
                         ...prev,
                         preserveLuminance: e.target.checked,
                       }))
