@@ -1,0 +1,8 @@
+name = "chromamap-vlm-proxy"
+main = "proxy.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+# 可替换为任意 OpenAI 兼容视觉接口，例如阿里云百炼 / 硅基流动 / OpenRouter
+UPSTREAM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+ALLOWED_ORIGIN = "*"

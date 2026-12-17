@@ -1,0 +1,183 @@
+import {
+  Download,
+  FileImage,
+  FolderInput,
+  Loader2,
+  Settings2,
+  Sparkles,
+  Wand2,
+} from 'lucide-react';
+import { useRef } from 'react';
+import type { VisionProviderConfig } from '../../core/types.ts';
+import { isVlmConfigured } from '../../core/vision/vlmClient.ts';
+
+interface TopBarProps {
+  readonly psdName: string | null;
+  readonly cardName: string | null;
+  readonly isParsingPsd: boolean;
+  readonly isAnalyzing: boolean;
+  readonly visionConfig: VisionProviderConfig;
+  readonly activeMapCount: number;
+  readonly onImportPsd: (file: File) => void;
+  readonly onImportCard: (file: File) => void;
+  readonly onLoadDemo: () => void;
+  readonly onRunAnalysis: () => void;
+  readonly onOpenAiSettings: () => void;
+  readonly onOpenExport: () => void;
+}
+
+export function TopBar({
+  psdName,
+  cardName,
+  isParsingPsd,
+  isAnalyzing,
+  visionConfig,
+  activeMapCount,
+  onImportPsd,
+  onImportCard,
+  onLoadDemo,
+  onRunAnalysis,
+  onOpenAiSettings,
+  onOpenExport,
+}: TopBarProps) {
+  const psdInputRef = useRef<HTMLInputElement>(null);
+  const cardInputRef = useRef<HTMLInputElement>(null);
+  const aiReady = isVlmConfigured(visionConfig);
+
+  return (
+    <header className="topbar">
+      <div className="topbar-left">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="cmRamp" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stopColor="#5C2D36" />
+                  <stop offset="52%" stopColor="#E08B5F" />
+                  <stop offset="100%" stopColor="#F5D7C6" />
+                </linearGradient>
+              </defs>
+              <rect x="3" y="4" width="18" height="7" rx="3.5" fill="url(#cmRamp)" />
+              <rect x="3" y="13.5" width="11" height="6.5" rx="3.25" fill="#F3F3F5" fillOpacity="0.88" />
+              <circle cx="18.2" cy="16.75" r="3.1" fill="#E08B5F" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="brand-title">ChromaMap</h1>
+            <span className="brand-sub">客制化色卡 · 渐变映射工坊</span>
+          </div>
+        </div>
+
+        <input
+          ref={psdInputRef}
+          id="input-psd-file"
+          type="file"
+          accept=".psd,image/vnd.adobe.photoshop"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onImportPsd(file);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={cardInputRef}
+          id="input-card-file"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onImportCard(file);
+            e.target.value = '';
+          }}
+        />
+
+        <button
+          id="btn-import-psd"
+          type="button"
+          className="btn btn-surface"
+          disabled={isParsingPsd}
+          onClick={() => psdInputRef.current?.click()}
+          title={psdName ? `当前 PSD：${psdName}` : '导入分层 PSD 源文件'}
+        >
+          {isParsingPsd ? <Loader2 size={14} className="spin" /> : <FolderInput size={14} />}
+          <span>{psdName ? '更换 PSD' : '导入 PSD'}</span>
+        </button>
+
+        <button
+          id="btn-import-card"
+          type="button"
+          className="btn btn-surface"
+          onClick={() => cardInputRef.current?.click()}
+          title={cardName ? `当前色卡：${cardName}` : '导入 PNG / JPG 色卡例图'}
+        >
+          <FileImage size={14} />
+          <span>{cardName ? '更换色卡' : '导入色卡'}</span>
+        </button>
+
+        <button
+          id="btn-load-demo"
+          type="button"
+          className="btn btn-ghost hide-compact"
+          disabled={isParsingPsd || isAnalyzing}
+          onClick={onLoadDemo}
+          title="载入内置紫发少女分层 PSD 与带备注文字的色卡例图"
+        >
+          <Wand2 size={14} />
+          <span>示例工程</span>
+        </button>
+      </div>
+
+      <div className="topbar-center">
+        <button
+          id="btn-analyze-card"
+          type="button"
+          className="btn btn-accent"
+          disabled={!cardName || isAnalyzing}
+          onClick={onRunAnalysis}
+          title="识别色卡部位与备注、屏蔽废色字样、检测疑似遗漏色并自动配对 PSD 图层"
+        >
+          {isAnalyzing ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+          <span>{isAnalyzing ? '正在识色配对…' : '智能识色配对'}</span>
+        </button>
+
+        <button
+          id="btn-ai-status"
+          type="button"
+          className="status-chip hide-compact"
+          onClick={onOpenAiSettings}
+          title="点击配置通用视觉 AI 接口（OpenAI 兼容 / Gemini / Cloudflare 代理）"
+        >
+          <span className={`status-dot ${aiReady ? 'ok' : 'warn'}`} />
+          <span>{aiReady ? `AI · ${visionConfig.model}` : '本地离线 OKLab'}</span>
+        </button>
+      </div>
+
+      <div className="topbar-right">
+        <button
+          id="btn-ai-settings"
+          type="button"
+          className="btn btn-ghost"
+          onClick={onOpenAiSettings}
+          title="配置通用视觉 AI 接口"
+        >
+          <Settings2 size={15} />
+          <span className="hide-compact">AI 接口</span>
+        </button>
+
+        <button
+          id="btn-open-export"
+          type="button"
+          className="btn btn-primary-ivory"
+          disabled={!psdName}
+          onClick={onOpenExport}
+          title="原分辨率导出分层 PSD、高清 PNG 或 Procreate .swatches 色板"
+        >
+          <Download size={14} />
+          <span>导出{activeMapCount > 0 ? ` (${activeMapCount})` : ''}</span>
+        </button>
+      </div>
+    </header>
+  );
+}
