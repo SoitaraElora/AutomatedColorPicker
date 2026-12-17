@@ -19,6 +19,7 @@ import {
   type ColorPart,
   type GradientRampDirection,
   type IgnoredRegion,
+  type LayerSemanticTag,
   type MissingColorCluster,
   type PartCategory,
   type PsdLayerNode,
@@ -31,6 +32,7 @@ interface PalettePanelProps {
   readonly ignoredRegions: readonly IgnoredRegion[];
   readonly globalNotes: string;
   readonly psdLayers: readonly PsdLayerNode[];
+  readonly layerTags: Record<string, LayerSemanticTag>;
   readonly selectedPartId: string | null;
   readonly highlightedMissingId: string | null;
   readonly hasActiveStopToFill: boolean;
@@ -54,12 +56,24 @@ interface PalettePanelProps {
   readonly onRescueWasteRegion: (region: IgnoredRegion) => void;
 }
 
+function formatLayerOptionLabel(
+  layer: PsdLayerNode,
+  tag: LayerSemanticTag | undefined,
+): string {
+  if (!tag) return `${layer.path} [未打标]`;
+  if (tag.role === 'lineart') return `${layer.path} [线稿·保护]`;
+  if (tag.role === 'effect') return `${layer.path} [特效·保护]`;
+  if (tag.role === 'background') return `${layer.path} [背景·保护]`;
+  return `${layer.path} [${tag.label}]`;
+}
+
 export function PalettePanel({
   parts,
   missingColors,
   ignoredRegions,
   globalNotes,
   psdLayers,
+  layerTags,
   selectedPartId,
   highlightedMissingId,
   hasActiveStopToFill,
@@ -387,7 +401,7 @@ export function PalettePanel({
                           </option>
                           {paintableLayers.map((layer) => (
                             <option key={layer.id} value={layer.id}>
-                              {layer.path}
+                              {formatLayerOptionLabel(layer, layerTags[layer.id])}
                             </option>
                           ))}
                         </select>
@@ -418,10 +432,14 @@ export function PalettePanel({
                           <span>
                             已配对：
                             {part.mappedLayerIds
-                              .map(
-                                (id) =>
-                                  psdLayers.find((l) => l.id === id)?.name ?? id,
-                              )
+                              .map((id) => {
+                                const foundLayer = psdLayers.find((l) => l.id === id);
+                                const tag = layerTags[id];
+                                const baseName = foundLayer?.name ?? id;
+                                return tag && tag.label !== baseName
+                                  ? `${baseName} (${tag.label})`
+                                  : baseName;
+                              })
                               .join('、')}
                           </span>
                         </div>

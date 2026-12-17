@@ -121,6 +121,11 @@ interface TrimmedPreviewResult {
   readonly offsetX: number;
   readonly offsetY: number;
   readonly dominantHex?: string;
+  readonly luminanceStats?: {
+    readonly p5: number;
+    readonly p50: number;
+    readonly p95: number;
+  };
 }
 
 /**
@@ -177,6 +182,7 @@ export function downsampleAndTrimRgba(
   let domG = 0;
   let domB = 0;
   let domCount = 0;
+  const lumHist = new Uint32Array(256);
 
   // Pass 2: area-averaging downsample directly from the tight trimmed sub-rectangle
   // For large reduction ratios (>3x), stride inner sampling cleanly to keep 200MB+ PSDs blazingly fast on iPad
@@ -223,14 +229,45 @@ export function downsampleAndTrimRgba(
         dst[o + 1] = outG;
         dst[o + 2] = outB;
         dst[o + 3] = outA;
-        if (outA > 140) {
+        if (outA > 120) {
           domR += outR;
           domG += outG;
           domB += outB;
           domCount += 1;
+          const lumByte = clampByte(0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+          lumHist[lumByte] += 1;
         }
       }
     }
+  }
+
+  let luminanceStats: { readonly p5: number; readonly p50: number; readonly p95: number } | undefined;
+  if (domCount >= 8) {
+    const q5Target = domCount * 0.05;
+    const q50Target = domCount * 0.5;
+    const q95Target = domCount * 0.95;
+    let acc = 0;
+    let p5 = 0;
+    let p50 = 0.5;
+    let p95 = 1;
+    let got5 = false;
+    let got50 = false;
+    for (let b = 0; b < 256; b++) {
+      acc += lumHist[b];
+      if (!got5 && acc >= q5Target) {
+        p5 = b / 255;
+        got5 = true;
+      }
+      if (!got50 && acc >= q50Target) {
+        p50 = b / 255;
+        got50 = true;
+      }
+      if (acc >= q95Target) {
+        p95 = b / 255;
+        break;
+      }
+    }
+    luminanceStats = { p5, p50, p95 };
   }
 
   return {
@@ -240,6 +277,7 @@ export function downsampleAndTrimRgba(
     offsetX,
     offsetY,
     dominantHex: domCount > 0 ? rgbToHex(domR / domCount, domG / domCount, domB / domCount) : undefined,
+    luminanceStats,
   };
 }
 
@@ -360,6 +398,7 @@ export function parsePsdBufferCore(
       let pTop = 0;
       let hasPixels = false;
       let dominantHex: string | undefined;
+      let luminanceStats: PsdLayerNode['luminanceStats'];
 
       if (!isGroup) {
         processedLeaves += 1;
@@ -387,6 +426,7 @@ export function parsePsdBufferCore(
             pLeft = Math.round(left * previewScale) + trimmed.offsetX;
             pTop = Math.round(top * previewScale) + trimmed.offsetY;
             dominantHex = trimmed.dominantHex;
+            luminanceStats = trimmed.luminanceStats;
             hasPixels = true;
             renderOrderIds.push(id);
             transferables.push(previewPixels.buffer);
@@ -422,6 +462,7 @@ export function parsePsdBufferCore(
         previewLeft: pLeft,
         previewTop: pTop,
         dominantHex,
+        luminanceStats,
       };
       nodeById.set(id, node);
       childIds.push(id);

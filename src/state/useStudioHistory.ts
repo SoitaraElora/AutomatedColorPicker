@@ -3,6 +3,7 @@ import type {
   ColorPart,
   GradientMapConfig,
   IgnoredRegion,
+  LayerSemanticTag,
   MissingColorCluster,
 } from '../core/types.ts';
 
@@ -17,6 +18,7 @@ export interface StudioSnapshot {
   readonly globalNotes: string;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly layerTags: Record<string, LayerSemanticTag>;
 }
 
 export const EMPTY_STUDIO_SNAPSHOT: StudioSnapshot = {
@@ -26,6 +28,7 @@ export const EMPTY_STUDIO_SNAPSHOT: StudioSnapshot = {
   globalNotes: '',
   gradientMaps: {},
   visibilityOverrides: {},
+  layerTags: {},
 };
 
 export interface HistoryEntry {

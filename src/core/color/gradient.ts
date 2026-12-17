@@ -4,6 +4,7 @@ import type {
   GradientPresetStyle,
   GradientStop,
   GrayscaleMode,
+  LayerLuminanceStats,
   SampledColor,
 } from '../types.ts';
 import {
@@ -128,6 +129,8 @@ export function synthesizeGradientMapFromColors(
     readonly style?: GradientPresetStyle;
     readonly sourcePartId?: string;
     readonly existingStrength?: number;
+    /** Optional target PSD layer luminance quantiles for Auto-Range luminance anchoring */
+    readonly targetLuminance?: LayerLuminanceStats;
   },
 ): GradientMapConfig {
   const style: GradientPresetStyle = options?.style ?? 'natural';
@@ -215,6 +218,23 @@ export function synthesizeGradientMapFromColors(
         { id: createStopId(), position: 0.82, hex: lightest.hex },
         { id: createStopId(), position: 1.0, hex: lightAnchor },
       ];
+    }
+  }
+
+  // Auto-Range Luminance Anchoring:
+  // If the target PSD layer is bright-skewed (e.g. white hair p5=0.72..p95=0.99) or dark-skewed
+  // (e.g. dark ink hair p5=0.05..p95=0.42), remap the stops onto the layer's real pixel range!
+  const lum = options?.targetLuminance;
+  if (lum) {
+    const rawSpan = lum.p95 - lum.p5;
+    if (rawSpan >= 0.08 && rawSpan < 0.78) {
+      const low = clamp01(lum.p5 - 0.04);
+      const high = clamp01(lum.p95 + 0.04);
+      const span = Math.max(0.1, high - low);
+      stops = stops.map((s) => ({
+        ...s,
+        position: Number(clamp01(low + s.position * span).toFixed(3)),
+      }));
     }
   }
 

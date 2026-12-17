@@ -2,7 +2,6 @@ import { Effect } from 'effect';
 import {
   analyzeColorCardLocally,
   scanMissingColors,
-  suggestPsdLayersForPart,
 } from '../color/coverage.ts';
 import { clamp01 } from '../color/oklab.ts';
 import {
@@ -11,10 +10,15 @@ import {
   sampleColorsFromRegion,
   samplePixelPatch,
 } from '../color/sampler.ts';
+import {
+  extractInitialLayerSemantics,
+  matchPartsToSemanticLayers,
+} from '../psd/layerSemantics.ts';
 import type {
   AnalysisResult,
   ColorPart,
   IgnoredRegion,
+  LayerSemanticTag,
   NormalizedPoint,
   NormalizedRect,
   PsdLayerNode,
@@ -44,6 +48,7 @@ function rectsOverlapHeavily(a: NormalizedRect, b: NormalizedRect): boolean {
 export interface AnalyzeCardInput {
   readonly imageData: ImageData;
   readonly psdLayers: readonly PsdLayerNode[];
+  readonly layerTags?: Record<string, LayerSemanticTag>;
   readonly visionConfig: VisionProviderConfig;
   readonly mode: 'auto' | 'vlm' | 'local';
 }
@@ -55,7 +60,7 @@ export interface AnalyzeCardInput {
  * 3. Ground-truths every VLM part via local pixel sampling (eliminates AI hex drift!).
  * 4. Merges waste/text/border ignored regions.
  * 5. Runs anti-omission global scan to catch any unassigned colors ("疑似遗漏色").
- * 6. Reconciles PSD layer bindings with valid IDs + fuzzy bilingual matcher.
+ * 6. Reconciles PSD layer bindings via semantic tags (protecting lineart/effect/background & untagged generic layers).
  */
 export function runColorCardAnalysisPipeline(
   input: AnalyzeCardInput,
@@ -64,6 +69,7 @@ export function runColorCardAnalysisPipeline(
     const startedAt = performance.now();
     const bg = detectBackgroundProfile(input.imageData);
     const warnings: string[] = [];
+    const effectiveLayerTags = input.layerTags ?? extractInitialLayerSemantics(input.psdLayers);
 
     const shouldTryVlm =
       input.mode === 'vlm' || (input.mode === 'auto' && isVlmConfigured(input.visionConfig));
@@ -73,6 +79,7 @@ export function runColorCardAnalysisPipeline(
         input.visionConfig,
         input.imageData,
         input.psdLayers,
+        effectiveLayerTags,
       ).pipe(
         Effect.map((data) => ({ ok: true as const, data })),
         Effect.catch((err) =>
@@ -85,8 +92,11 @@ export function runColorCardAnalysisPipeline(
 
       if (vlmOutcome.ok) {
         const vlm = vlmOutcome.data;
-        const validLayerIds = new Set(
-          input.psdLayers.filter((l) => !l.isGroup && l.hasPixels).map((l) => l.id),
+        // Only allow VLM auto-binding to leaf pixel layers that have an explicit paintable semantic tag
+        const paintableTaggedLayerIds = new Set(
+          input.psdLayers
+            .filter((l) => !l.isGroup && l.hasPixels && effectiveLayerTags[l.id]?.role === 'paint')
+            .map((l) => l.id),
         );
 
         // Combine VLM ignored regions with local edge-banner detection
@@ -118,7 +128,7 @@ export function runColorCardAnalysisPipeline(
         }
 
         // Ground-truth every VLM part against exact local PNG pixels
-        const parts: ColorPart[] = vlm.parts.map((vp, idx) => {
+        const rawParts: ColorPart[] = vlm.parts.map((vp, idx) => {
           const region = normalizeRect(vp.region);
           const samplePoints: NormalizedPoint[] = (vp.samplePoints ?? []).map((p) => ({
             x: clamp01(p.x),
@@ -143,15 +153,8 @@ export function runColorCardAnalysisPipeline(
             };
 
           const vlmSuggested = (vp.suggestedPsdLayerIds ?? []).filter((id) =>
-            validLayerIds.has(id),
+            paintableTaggedLayerIds.has(id),
           );
-          const mappedLayerIds =
-            vlmSuggested.length > 0
-              ? vlmSuggested
-              : suggestPsdLayersForPart(
-                  { category: vp.category, subPart: vp.subPart, label: vp.label },
-                  input.psdLayers,
-                );
 
           return {
             id: `vlm_part_${idx + 1}`,
@@ -162,9 +165,23 @@ export function runColorCardAnalysisPipeline(
             region,
             anchor,
             colors: exactColors,
-            mappedLayerIds,
+            mappedLayerIds: vlmSuggested,
             confidence: clamp01(vp.confidence ?? 0.88),
             source: 'vlm',
+          };
+        });
+
+        // Fill remaining unpaired parts using slot-aware semantic matching
+        const semanticPairs = matchPartsToSemanticLayers(
+          rawParts,
+          input.psdLayers,
+          effectiveLayerTags,
+        );
+        const parts: ColorPart[] = rawParts.map((part) => {
+          if (part.mappedLayerIds.length > 0) return part;
+          return {
+            ...part,
+            mappedLayerIds: semanticPairs.get(part.id) ?? [],
           };
         });
 
@@ -196,10 +213,20 @@ export function runColorCardAnalysisPipeline(
     }
 
     const localResult = analyzeColorCardLocally(input.imageData, bg, input.psdLayers);
+    const localSemanticPairs = matchPartsToSemanticLayers(
+      localResult.parts,
+      input.psdLayers,
+      effectiveLayerTags,
+    );
+    const pairedLocalParts: ColorPart[] = localResult.parts.map((part) => ({
+      ...part,
+      mappedLayerIds: localSemanticPairs.get(part.id) ?? [],
+    }));
+
     return {
       engine: 'local',
       globalNotes: localResult.globalNotes,
-      parts: localResult.parts,
+      parts: pairedLocalParts,
       missingColors: localResult.missingColors,
       ignoredRegions: localResult.ignoredRegions,
       warnings,

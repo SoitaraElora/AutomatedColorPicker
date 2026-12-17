@@ -1150,6 +1150,81 @@ button {
   flex-shrink: 0;
 }
 
+.layer-tag-pill {
+  font-size: 10px;
+  line-height: 1.25;
+  padding: 2px 6px;
+  border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--ink-secondary);
+  transition: border-color 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+
+.layer-tag-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.layer-tag-pill.role-paint {
+  background: rgba(114, 179, 140, 0.14);
+  border-color: rgba(114, 179, 140, 0.36);
+  color: #b4e2c6;
+}
+
+.layer-tag-pill.role-paint.src-vlm {
+  background: rgba(224, 139, 95, 0.14);
+  border-color: rgba(224, 139, 95, 0.38);
+  color: #f0be9f;
+}
+
+.layer-tag-pill.role-protected {
+  background: rgba(154, 154, 168, 0.12);
+  border-color: rgba(154, 154, 168, 0.3);
+  color: var(--ink-muted);
+}
+
+.layer-tag-pill.role-untagged {
+  border-style: dashed;
+  border-color: rgba(229, 168, 75, 0.42);
+  background: rgba(229, 168, 75, 0.08);
+  color: var(--warn);
+}
+
+.layer-tag-editor {
+  margin: 4px 4px 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg-shell);
+  border: 1px solid var(--border-medium);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.layer-tag-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.layer-tag-editor-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.layer-tag-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 /* Gradient Map Inspector */
 .gradient-editor-panel {
   flex-shrink: 0;

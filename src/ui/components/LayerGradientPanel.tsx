@@ -1,14 +1,18 @@
 import {
   ArrowLeftRight,
+  Check,
   CornerDownRight,
   Eye,
   EyeOff,
   Folder,
   Layers,
+  Loader2,
   Pipette,
   Plus,
   RotateCcw,
+  ScanEye,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
@@ -18,15 +22,21 @@ import {
   synthesizeGradientMapFromColors,
 } from '../../core/color/gradient.ts';
 import { clamp01 } from '../../core/color/oklab.ts';
-import type {
-  ColorPart,
-  GradientInterpolation,
-  GradientMapConfig,
-  GradientPresetStyle,
-  GradientRampDirection,
-  GradientStop,
-  GrayscaleMode,
-  PsdDocumentModel,
+import {
+  CATEGORY_METADATA,
+  PART_CATEGORIES,
+  type ColorPart,
+  type GradientInterpolation,
+  type GradientMapConfig,
+  type GradientPresetStyle,
+  type GradientRampDirection,
+  type GradientStop,
+  type GrayscaleMode,
+  type LayerSemanticRole,
+  type LayerSemanticTag,
+  type PartCategory,
+  type PsdDocumentModel,
+  type PsdLayerNode,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
 
@@ -36,10 +46,16 @@ interface LayerGradientPanelProps {
   readonly selectedLayerId: string | null;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly layerTags: Record<string, LayerSemanticTag>;
+  readonly isIdentifyingLayers: boolean;
   readonly activeStopId: string | null;
   readonly isPickingStopColor: boolean;
   readonly rampDirection: GradientRampDirection;
+  readonly autoRange: boolean;
   readonly onToggleRampDirection: () => void;
+  readonly onToggleAutoRange: () => void;
+  readonly onIdentifyLayersWithAi: (scanAll?: boolean) => void;
+  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
   readonly onSelectLayer: (layerId: string) => void;
   readonly onToggleLayerVisibility: (layerId: string, nextVisible: boolean) => void;
   readonly onUpdateGradientMap: (
@@ -54,6 +70,15 @@ interface LayerGradientPanelProps {
   readonly onRequestPickStopFromCard: (stopId: string) => void;
 }
 
+interface TagEditorDraft {
+  readonly layerId: string;
+  readonly role: LayerSemanticRole;
+  readonly category: PartCategory;
+  readonly subPart: string;
+  readonly slotIndex: string;
+  readonly label: string;
+}
+
 const PRESET_OPTIONS: ReadonlyArray<{ readonly id: GradientPresetStyle; readonly label: string }> = [
   { id: 'natural', label: '自然影调' },
   { id: 'cel', label: '赛璐璐' },
@@ -61,16 +86,71 @@ const PRESET_OPTIONS: ReadonlyArray<{ readonly id: GradientPresetStyle; readonly
   { id: 'exact', label: '原色保留' },
 ];
 
+const ROLE_OPTIONS: ReadonlyArray<{ readonly id: LayerSemanticRole; readonly label: string }> = [
+  { id: 'paint', label: '填色层 (自动配对)' },
+  { id: 'lineart', label: '线稿·保护 (跳过)' },
+  { id: 'effect', label: '特效·保护 (跳过)' },
+  { id: 'background', label: '背景·保护 (跳过)' },
+];
+
+function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
+  readonly text: string;
+  readonly className: string;
+  readonly title: string;
+} {
+  if (!tag) {
+    return {
+      text: '未打标',
+      className: 'layer-tag-pill role-untagged',
+      title: '未打标图层（一键套用不会瞎猜）；点击手动打标，或点上方「AI 识图层」自动识别',
+    };
+  }
+  if (tag.role === 'lineart') {
+    return {
+      text: '线稿·保护',
+      className: 'layer-tag-pill role-protected',
+      title: '线稿保护层：一键套用时自动跳过（点击可修改标签）',
+    };
+  }
+  if (tag.role === 'effect') {
+    return {
+      text: '特效·保护',
+      className: 'layer-tag-pill role-protected',
+      title: '光效/高光保护层：一键套用时自动跳过（点击可修改标签）',
+    };
+  }
+  if (tag.role === 'background') {
+    return {
+      text: '背景·保护',
+      className: 'layer-tag-pill role-protected',
+      title: '背景保护层：一键套用时自动跳过（点击可修改标签）',
+    };
+  }
+  const srcLabel =
+    tag.source === 'vlm' ? 'AI 拼图识别' : tag.source === 'manual' ? '手动标记' : '命名规则';
+  return {
+    text: tag.label,
+    className: `layer-tag-pill role-paint ${tag.source === 'vlm' ? 'src-vlm' : ''}`,
+    title: `语义标签：${CATEGORY_METADATA[tag.category].label} / ${tag.subPart}${tag.slotIndex ? ` #${tag.slotIndex}` : ''}（${srcLabel}，点击可编辑）`,
+  };
+}
+
 export function LayerGradientPanel({
   doc,
   parts,
   selectedLayerId,
   gradientMaps,
   visibilityOverrides,
+  layerTags,
+  isIdentifyingLayers,
   activeStopId,
   isPickingStopColor,
   rampDirection,
+  autoRange,
   onToggleRampDirection,
+  onToggleAutoRange,
+  onIdentifyLayersWithAi,
+  onUpdateLayerTag,
   onSelectLayer,
   onToggleLayerVisibility,
   onUpdateGradientMap,
@@ -81,11 +161,15 @@ export function LayerGradientPanel({
 }: LayerGradientPanelProps) {
   const rampBarRef = useRef<HTMLDivElement>(null);
   const [hexEdit, setHexEdit] = useState<{ readonly stopId: string; readonly value: string } | null>(null);
+  const [tagDraft, setTagDraft] = useState<TagEditorDraft | null>(null);
   const isLightLeft = rampDirection === 'light-left';
 
   const selectedLayer = doc?.layers.find((l) => l.id === selectedLayerId) ?? null;
   const activeConfig =
     selectedLayer && !selectedLayer.isGroup ? gradientMaps[selectedLayer.id] ?? null : null;
+
+  const paintableLayers = doc ? doc.layers.filter((l) => !l.isGroup && l.hasPixels) : [];
+  const untaggedCount = paintableLayers.filter((l) => !layerTags[l.id]).length;
 
   const sortedStops = activeConfig ? sortStops(activeConfig.stops) : [];
   const activeStop =
@@ -100,6 +184,49 @@ export function LayerGradientPanel({
 
   const hexInputValue =
     activeStop && hexEdit?.stopId === activeStop.id ? hexEdit.value : (activeStop?.hex ?? '');
+
+  const openTagEditor = (layer: PsdLayerNode) => {
+    if (tagDraft?.layerId === layer.id) {
+      setTagDraft(null);
+      return;
+    }
+    onSelectLayer(layer.id);
+    const existing = layerTags[layer.id];
+    const category: PartCategory = existing?.category ?? 'hair';
+    const subPart = existing?.subPart ?? CATEGORY_METADATA[category].subParts[0];
+    const slotIndex = existing?.slotIndex ? String(existing.slotIndex) : '';
+    const role: LayerSemanticRole = existing?.role ?? 'paint';
+    setTagDraft({
+      layerId: layer.id,
+      role,
+      category,
+      subPart,
+      slotIndex,
+      label: existing?.label ?? subPart,
+    });
+  };
+
+  const handleSaveTagDraft = () => {
+    if (!tagDraft) return;
+    const parsedSlot = tagDraft.slotIndex ? Number.parseInt(tagDraft.slotIndex, 10) : undefined;
+    const validSlot =
+      parsedSlot !== undefined && Number.isFinite(parsedSlot) && parsedSlot >= 1
+        ? parsedSlot
+        : undefined;
+    const cleanLabel =
+      tagDraft.label.trim() ||
+      (validSlot ? `${tagDraft.subPart}-${validSlot}` : tagDraft.subPart);
+    onUpdateLayerTag(tagDraft.layerId, {
+      category: tagDraft.category,
+      subPart: tagDraft.subPart,
+      slotIndex: tagDraft.role === 'paint' ? validSlot : undefined,
+      label: cleanLabel,
+      role: tagDraft.role,
+      source: 'manual',
+      confidence: 1,
+    });
+    setTagDraft(null);
+  };
 
   const updateCurrentMap = (
     label: string,
@@ -184,6 +311,7 @@ export function LayerGradientPanel({
       style,
       sourcePartId: part.id,
       existingStrength: activeConfig?.strength ?? 1,
+      targetLuminance: autoRange ? selectedLayer.luminanceStats : undefined,
     });
     onUpdateGradientMap(selectedLayer.id, next, label);
     onSetActiveStopId(next.stops[Math.floor(next.stops.length / 2)]?.id ?? null);
@@ -199,17 +327,45 @@ export function LayerGradientPanel({
         <div className="pane-title">
           <Layers size={13} />
           <span>PSD 图层结构</span>
+          <span className="pane-meta">
+            {doc ? `${doc.renderOrderIds.length} 层` : '未导入'}
+          </span>
         </div>
-        <span className="pane-meta">
-          {doc ? `${doc.renderOrderIds.length} 像素层` : '未导入'}
-        </span>
+        {doc && paintableLayers.length > 0 && (
+          <button
+            id="btn-identify-layers"
+            type="button"
+            className={`btn btn-sm ${untaggedCount > 0 ? 'btn-accent' : 'btn-surface'}`}
+            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+            disabled={isIdentifyingLayers}
+            onClick={() => onIdentifyLayersWithAi(untaggedCount === 0)}
+            title={
+              untaggedCount > 0
+                ? `用 1 张拼图低成本 AI 识别 ${untaggedCount} 个未打标图层（识别后写入模板缓存，下次 0 Token）`
+                : '用 AI 拼图重新校验全部像素图层的部位语义'
+            }
+          >
+            {isIdentifyingLayers ? (
+              <Loader2 size={12} className="spin" />
+            ) : (
+              <ScanEye size={12} />
+            )}
+            <span>
+              {isIdentifyingLayers
+                ? '识图中…'
+                : untaggedCount > 0
+                  ? `AI 识图层 (${untaggedCount})`
+                  : 'AI 识图层'}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Hierarchical PSD Layer Tree */}
       <div className="layer-tree-scroll">
         {!doc ? (
           <div className="callout" style={{ margin: 6, textAlign: 'center' }}>
-            导入 PSD 后将在此显示完整分组、剪贴蒙版与混合模式。
+            导入 PSD 后将在此显示完整分组、剪贴蒙版与语义标签；支持 <code>头发-前</code> / <code>头发——后</code> / <code>配饰-1</code> 零 Token 模糊命名识别。
           </div>
         ) : (
           doc.layers.map((layer) => {
@@ -217,57 +373,269 @@ export function LayerGradientPanel({
             const ownVisible = hasOv ? visibilityOverrides[layer.id] : !layer.hidden;
             const gm = gradientMaps[layer.id];
             const isSel = layer.id === selectedLayerId;
+            const tag = layerTags[layer.id];
+            const pill = !layer.isGroup && layer.hasPixels ? getTagPillDisplay(tag) : null;
+            const isEditingTag = tagDraft?.layerId === layer.id;
 
             return (
-              <div
-                key={layer.id}
-                className={`layer-row ${isSel ? 'selected' : ''} ${!ownVisible ? 'hidden-layer' : ''}`}
-                style={{ paddingLeft: 8 + layer.depth * 14 }}
-                onClick={() => {
-                  if (!layer.isGroup) onSelectLayer(layer.id);
-                }}
-              >
-                <button
-                  type="button"
-                  className="layer-vis-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleLayerVisibility(layer.id, !ownVisible);
+              <div key={layer.id}>
+                <div
+                  className={`layer-row ${isSel ? 'selected' : ''} ${!ownVisible ? 'hidden-layer' : ''}`}
+                  style={{ paddingLeft: 8 + layer.depth * 14 }}
+                  onClick={() => {
+                    if (!layer.isGroup) onSelectLayer(layer.id);
                   }}
-                  title={ownVisible ? '隐藏图层' : '显示图层'}
                 >
-                  {ownVisible ? <Eye size={13} /> : <EyeOff size={13} />}
-                </button>
-
-                {layer.clipping && (
-                  <CornerDownRight size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                )}
-
-                {layer.isGroup ? (
-                  <Folder size={13} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
-                ) : (
-                  <span
-                    className="layer-swatch-mini"
-                    style={{ backgroundColor: layer.dominantHex ?? '#55555b' }}
-                  />
-                )}
-
-                <span className={`layer-name ${layer.isGroup ? 'layer-group-name' : ''}`}>
-                  {layer.name}
-                </span>
-
-                {layer.blendMode !== 'normal' && !layer.isGroup && (
-                  <span className="layer-badge">{layer.blendMode}</span>
-                )}
-
-                {gm && gm.enabled && gm.strength > 0 && (
-                  <span
-                    className="layer-grad-bar-mini"
-                    style={{
-                      background: gradientConfigToCss(gm.stops, gm.interpolation, rampDirection),
+                  <button
+                    type="button"
+                    className="layer-vis-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleLayerVisibility(layer.id, !ownVisible);
                     }}
-                    title="已启用渐变映射"
-                  />
+                    title={ownVisible ? '隐藏图层' : '显示图层'}
+                  >
+                    {ownVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+                  </button>
+
+                  {layer.clipping && (
+                    <CornerDownRight size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                  )}
+
+                  {layer.isGroup ? (
+                    <Folder size={13} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
+                  ) : (
+                    <span
+                      className="layer-swatch-mini"
+                      style={{ backgroundColor: layer.dominantHex ?? '#55555b' }}
+                    />
+                  )}
+
+                  <span className={`layer-name ${layer.isGroup ? 'layer-group-name' : ''}`}>
+                    {layer.name}
+                  </span>
+
+                  {pill && (
+                    <button
+                      type="button"
+                      className={pill.className}
+                      title={pill.title}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openTagEditor(layer);
+                      }}
+                    >
+                      {pill.text}
+                    </button>
+                  )}
+
+                  {layer.blendMode !== 'normal' && !layer.isGroup && (
+                    <span className="layer-badge">{layer.blendMode}</span>
+                  )}
+
+                  {gm && gm.enabled && gm.strength > 0 && (
+                    <span
+                      className="layer-grad-bar-mini"
+                      style={{
+                        background: gradientConfigToCss(gm.stops, gm.interpolation, rampDirection),
+                      }}
+                      title="已启用渐变映射"
+                    />
+                  )}
+                </div>
+
+                {isEditingTag && tagDraft && (
+                  <div
+                    className="layer-tag-editor"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="layer-tag-editor-grid">
+                      <label className="layer-tag-editor-label">
+                        <span>图层用途</span>
+                        <select
+                          className="layer-bind-select"
+                          value={tagDraft.role}
+                          onChange={(e) => {
+                            const nextRole = e.target.value as LayerSemanticRole;
+                            if (nextRole === 'lineart') {
+                              setTagDraft({
+                                ...tagDraft,
+                                role: nextRole,
+                                category: 'other',
+                                subPart: '线稿',
+                                slotIndex: '',
+                                label: '线稿',
+                              });
+                            } else if (nextRole === 'effect') {
+                              setTagDraft({
+                                ...tagDraft,
+                                role: nextRole,
+                                category: 'other',
+                                subPart: '高光',
+                                slotIndex: '',
+                                label: '发光/高光',
+                              });
+                            } else if (nextRole === 'background') {
+                              setTagDraft({
+                                ...tagDraft,
+                                role: nextRole,
+                                category: 'accessory',
+                                subPart: '背景/特效',
+                                slotIndex: '',
+                                label: '背景底色',
+                              });
+                            } else {
+                              setTagDraft({
+                                ...tagDraft,
+                                role: nextRole,
+                                label: tagDraft.slotIndex
+                                  ? `${tagDraft.subPart}-${tagDraft.slotIndex}`
+                                  : tagDraft.subPart,
+                              });
+                            }
+                          }}
+                        >
+                          {ROLE_OPTIONS.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      {tagDraft.role === 'paint' && (
+                        <label className="layer-tag-editor-label">
+                          <span>所属大类</span>
+                          <select
+                            className="layer-bind-select"
+                            value={tagDraft.category}
+                            onChange={(e) => {
+                              const nextCat = e.target.value as PartCategory;
+                              const firstSub = CATEGORY_METADATA[nextCat].subParts[0];
+                              setTagDraft({
+                                ...tagDraft,
+                                category: nextCat,
+                                subPart: firstSub,
+                                label: tagDraft.slotIndex
+                                  ? `${firstSub}-${tagDraft.slotIndex}`
+                                  : firstSub,
+                              });
+                            }}
+                          >
+                            {PART_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {CATEGORY_METADATA[cat].label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+
+                    {tagDraft.role === 'paint' && (
+                      <div className="layer-tag-editor-grid">
+                        <label className="layer-tag-editor-label">
+                          <span>细分部位</span>
+                          <select
+                            className="layer-bind-select"
+                            value={tagDraft.subPart}
+                            onChange={(e) => {
+                              const nextSub = e.target.value;
+                              setTagDraft({
+                                ...tagDraft,
+                                subPart: nextSub,
+                                label: tagDraft.slotIndex
+                                  ? `${nextSub}-${tagDraft.slotIndex}`
+                                  : nextSub,
+                              });
+                            }}
+                          >
+                            {!CATEGORY_METADATA[tagDraft.category].subParts.includes(
+                              tagDraft.subPart,
+                            ) && <option value={tagDraft.subPart}>{tagDraft.subPart}</option>}
+                            {CATEGORY_METADATA[tagDraft.category].subParts.map((sp) => (
+                              <option key={sp} value={sp}>
+                                {sp}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+
+                        <label className="layer-tag-editor-label">
+                          <span>序号槽位（多件配饰/服饰）</span>
+                          <select
+                            className="layer-bind-select"
+                            value={tagDraft.slotIndex}
+                            onChange={(e) => {
+                              const nextSlot = e.target.value;
+                              setTagDraft({
+                                ...tagDraft,
+                                slotIndex: nextSlot,
+                                label: nextSlot
+                                  ? `${tagDraft.subPart}-${nextSlot}`
+                                  : tagDraft.subPart,
+                              });
+                            }}
+                          >
+                            <option value="">无编号</option>
+                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                              <option key={n} value={String(n)}>
+                                #{n}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    )}
+
+                    <label className="layer-tag-editor-label">
+                      <span>显示标签</span>
+                      <input
+                        type="text"
+                        className="part-note-input"
+                        value={tagDraft.label}
+                        onChange={(e) =>
+                          setTagDraft({ ...tagDraft, label: e.target.value })
+                        }
+                      />
+                    </label>
+
+                    <div className="layer-tag-editor-actions">
+                      {tag ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => {
+                            onUpdateLayerTag(layer.id, null);
+                            setTagDraft(null);
+                          }}
+                        >
+                          清除标签
+                        </button>
+                      ) : (
+                        <span className="pane-meta">保存后自动记忆模板</span>
+                      )}
+                      <div style={{ display: 'flex', gap: 5 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setTagDraft(null)}
+                        >
+                          <X size={12} />
+                          <span>取消</span>
+                        </button>
+                        <button
+                          id="btn-save-layer-tag"
+                          type="button"
+                          className="btn btn-sm btn-accent"
+                          onClick={handleSaveTagDraft}
+                        >
+                          <Check size={12} />
+                          <span>保存标签</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
             );
@@ -372,6 +740,25 @@ export function LayerGradientPanel({
                 </button>
               )}
             </div>
+
+            <label
+              className="toggle-row"
+              style={{ cursor: 'pointer' }}
+              title="按目标图层真实像素明度区间 [p5–p95] 自动对齐暗/亮色标，解决白发过亮或深发发死问题"
+            >
+              <span>
+                明度自适应锚定 (Auto-Range)
+                {selectedLayer.luminanceStats
+                  ? ` · ${Math.round(selectedLayer.luminanceStats.p5 * 100)}%–${Math.round(selectedLayer.luminanceStats.p95 * 100)}%`
+                  : ''}
+              </span>
+              <input
+                id="chk-auto-range"
+                type="checkbox"
+                checked={autoRange}
+                onChange={onToggleAutoRange}
+              />
+            </label>
 
             {activeConfig && (
               <>

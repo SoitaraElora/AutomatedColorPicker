@@ -144,3 +144,28 @@ export function saveRampDirection(direction: GradientRampDirection): void {
     // Ignore storage errors
   }
 }
+
+const AUTO_RANGE_STORAGE_KEY = 'chromamap_auto_range_v1';
+
+/**
+ * Persists Auto-Range Luminance Anchoring preference (default ON):
+ * Anchors synthesized gradient stops onto each PSD layer's real pixel luminance range [p5..p95].
+ */
+export function loadAutoRange(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const saved = window.localStorage.getItem(AUTO_RANGE_STORAGE_KEY);
+    return saved === '0' ? false : true;
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoRange(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTO_RANGE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}

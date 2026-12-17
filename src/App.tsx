@@ -1,7 +1,6 @@
 import { Effect } from 'effect';
 import { Image as ImageIcon, Layers, Palette } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { suggestPsdLayersForPart } from './core/color/coverage.ts';
 import { synthesizeGradientMapFromColors } from './core/color/gradient.ts';
 import { buildProcreateSwatchesFile } from './core/color/procreateSwatches.ts';
 import { detectBackgroundProfile, sampleColorsFromRegion } from './core/color/sampler.ts';
@@ -12,6 +11,10 @@ import {
 } from './core/fileHelpers.ts';
 import { runColorCardAnalysisPipeline } from './core/pipeline/analyzePipeline.ts';
 import {
+  extractInitialLayerSemantics,
+  matchPartsToSemanticLayers,
+} from './core/psd/layerSemantics.ts';
+import {
   exportBakedPsdEffect,
   exportFullResPngEffect,
   parsePsdEffect,
@@ -21,23 +24,37 @@ import type {
   ColorPart,
   GradientRampDirection,
   IgnoredRegion,
+  LayerSemanticTag,
   MissingColorCluster,
   NormalizedPoint,
   PsdDocumentModel,
   SampledColor,
   VisionProviderConfig,
 } from './core/types.ts';
+import { identifyPsdLayersViaVlmEffect } from './core/vision/layerVisionClient.ts';
+import { isVlmConfigured } from './core/vision/vlmClient.ts';
 import {
   generateDemoColorCardBlob,
   generateDemoPsdBuffer,
 } from './demo/demoGenerator.ts';
 import {
+  loadAutoRange,
   loadRampDirection,
   loadVisionConfig,
+  saveAutoRange,
   saveRampDirection,
   saveVisionConfig,
 } from './state/settingsStorage.ts';
-import { useStudioHistory, type EditOptions } from './state/useStudioHistory.ts';
+import {
+  computePsdFingerprint,
+  loadCachedTemplateSemantics,
+  saveCachedTemplateSemantics,
+} from './state/templateCache.ts';
+import {
+  useStudioHistory,
+  type EditOptions,
+  type StudioSnapshot,
+} from './state/useStudioHistory.ts';
 import { AiSettingsModal } from './ui/components/AiSettingsModal.tsx';
 import {
   ColorCardPanel,
@@ -65,6 +82,7 @@ export function App() {
   const [rampDirection, setRampDirection] = useState<GradientRampDirection>(() =>
     loadRampDirection(),
   );
+  const [autoRange, setAutoRange] = useState<boolean>(() => loadAutoRange());
 
   // Unified Undo / Redo creative workspace history
   const history = useStudioHistory();
@@ -75,6 +93,7 @@ export function App() {
     globalNotes,
     gradientMaps,
     visibilityOverrides,
+    layerTags,
   } = history.present;
 
   // Ephemeral selection & tool UI state (not polled into undo snapshots)
@@ -91,6 +110,7 @@ export function App() {
     readonly total: number;
   } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isIdentifyingLayers, setIsIdentifyingLayers] = useState(false);
   const [isExporting, setIsExporting] = useState<'psd' | 'png' | 'swatches' | null>(null);
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -193,30 +213,75 @@ export function App() {
       const doc = outcome.doc;
       setPsdDoc(doc);
 
+      // Track A (0 Token): Parse fuzzy-hyphen naming rules + load cached template fingerprint tags
+      const namingTags = extractInitialLayerSemantics(doc.layers);
+      const fingerprint = computePsdFingerprint(doc);
+      const cachedTags = loadCachedTemplateSemantics(fingerprint);
+      const validLeafIds = new Set(
+        doc.layers.filter((l) => !l.isGroup && l.hasPixels).map((l) => l.id),
+      );
+
+      const mergedTags: Record<string, LayerSemanticTag> = { ...namingTags };
+      let cachedHitCount = 0;
+      if (cachedTags) {
+        for (const [id, tag] of Object.entries(cachedTags)) {
+          if (!validLeafIds.has(id)) continue;
+          // Preserve cached manual/AI tags, or naming tags if present
+          if (tag.source === 'manual' || tag.source === 'vlm' || !mergedTags[id]) {
+            mergedTags[id] = tag;
+            cachedHitCount += 1;
+          }
+        }
+      }
+
+      const repaintedParts = (() => {
+        if (history.present.parts.length === 0) return [];
+        const semanticPairs = matchPartsToSemanticLayers(
+          history.present.parts,
+          doc.layers,
+          mergedTags,
+        );
+        return history.present.parts.map((part) => ({
+          ...part,
+          mappedLayerIds: semanticPairs.get(part.id) ?? [],
+        }));
+      })();
+
       // Reset undo stack cleanly for the new PSD while preserving any already-analyzed color card parts
       history.resetHistory({
-        parts: history.present.parts.map((part) => ({
-          ...part,
-          mappedLayerIds: suggestPsdLayersForPart(part, doc.layers),
-        })),
+        parts: repaintedParts,
         missingColors: history.present.missingColors,
         ignoredRegions: history.present.ignoredRegions,
         globalNotes: history.present.globalNotes,
         gradientMaps: {},
         visibilityOverrides: {},
+        layerTags: mergedTags,
       });
 
       const firstLeaf =
-        doc.layers.find((l) => !l.isGroup && l.hasPixels && /前发|头发|hair/i.test(l.name)) ??
+        doc.layers.find(
+          (l) => !l.isGroup && l.hasPixels && mergedTags[l.id]?.role === 'paint' && mergedTags[l.id]?.category === 'hair',
+        ) ??
+        doc.layers.find((l) => !l.isGroup && l.hasPixels && mergedTags[l.id]?.role === 'paint') ??
         doc.layers.find((l) => !l.isGroup && l.hasPixels) ??
         null;
       setSelectedLayerId(firstLeaf?.id ?? null);
 
+      const untaggedCount = doc.layers.filter(
+        (l) => !l.isGroup && l.hasPixels && !mergedTags[l.id],
+      ).length;
       const sizeMb = (doc.fileSizeBytes / (1024 * 1024)).toFixed(1);
+      const semanticHint =
+        cachedHitCount > 0
+          ? `· 命中模板缓存 ${cachedHitCount} 层`
+          : untaggedCount > 0
+            ? `· ${untaggedCount} 层未命名，可点「AI 识图层」`
+            : `· 全部命名自动识别完成`;
       pushToast(
-        `已导入 PSD「${fileName}」（${sizeMb} MB · ${doc.width}×${doc.height} · ${doc.renderOrderIds.length} 有效像素层）`,
+        `已导入 PSD「${fileName}」（${sizeMb} MB · ${doc.width}×${doc.height} · ${doc.renderOrderIds.length} 层 ${semanticHint}）`,
+        4600,
       );
-      return doc;
+      return { doc, layerTags: mergedTags };
     },
     [history, pushToast],
   );
@@ -255,27 +320,180 @@ export function App() {
     [loadColorCardFromBlob],
   );
 
-  // === Run Effect-TS Master Analysis Pipeline ===
+  // === Track B: AI Contact Sheet Semantic Layer Identification (1024×1024 Grid + Template Cache) ===
+  const handleIdentifyLayersWithAi = useCallback(
+    async (scanAll = false) => {
+      if (!psdDoc) return;
+      if (!isVlmConfigured(visionConfig)) {
+        setAiModalOpen(true);
+        pushToast('请先配置通用视觉 AI 接口（如 Gemini Flash-Lite），即可一键识别未命名 PSD 图层', 4800);
+        return;
+      }
+
+      const allPixelLayers = psdDoc.layers.filter((l) => !l.isGroup && l.hasPixels);
+      const untagged = allPixelLayers.filter((l) => !layerTags[l.id]);
+      const targets = !scanAll && untagged.length > 0 ? untagged : allPixelLayers;
+      if (targets.length === 0) return;
+
+      setIsIdentifyingLayers(true);
+      const outcome = await Effect.runPromise(
+        identifyPsdLayersViaVlmEffect(visionConfig, psdDoc, targets).pipe(
+          Effect.map((data) => ({ ok: true as const, data })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, message: err.message })),
+        ),
+      );
+      setIsIdentifyingLayers(false);
+
+      if (!outcome.ok) {
+        pushToast(`AI 识别 PSD 图层失败：${outcome.message}`, 6000);
+        return;
+      }
+
+      const recognizedCount = Object.keys(outcome.data.tags).length;
+      const mergedTags: Record<string, LayerSemanticTag> = {
+        ...layerTags,
+        ...outcome.data.tags,
+      };
+      saveCachedTemplateSemantics(computePsdFingerprint(psdDoc), mergedTags);
+
+      history.applyEdit('AI 识别 PSD 图层语义', (prev) => {
+        if (prev.parts.length === 0) {
+          return { ...prev, layerTags: mergedTags };
+        }
+        const semanticPairs = matchPartsToSemanticLayers(prev.parts, psdDoc.layers, mergedTags);
+        return {
+          ...prev,
+          layerTags: mergedTags,
+          parts: prev.parts.map((p) => {
+            // Keep existing valid paintable bindings; fill unpaired parts cleanly
+            const existingValid = p.mappedLayerIds.filter(
+              (id) => mergedTags[id]?.role === 'paint',
+            );
+            return {
+              ...p,
+              mappedLayerIds:
+                existingValid.length > 0 ? existingValid : (semanticPairs.get(p.id) ?? []),
+            };
+          }),
+        };
+      });
+
+      pushToast(
+        `AI 图层识别完成（${outcome.data.sheetCount} 张拼图 · 识别 ${recognizedCount} 层），已写入模板缓存，下次复用 0 Token`,
+        4800,
+      );
+    },
+    [psdDoc, visionConfig, layerTags, history, pushToast],
+  );
+
+  // === Manual Semantic Layer Tag Update (persisted to Template Cache & Undo/Redo) ===
+  const handleUpdateLayerTag = useCallback(
+    (layerId: string, nextTag: LayerSemanticTag | null) => {
+      if (!psdDoc) return;
+      const layerName = psdDoc.layers.find((l) => l.id === layerId)?.name ?? '图层';
+      const label = nextTag
+        ? `标记「${layerName}」为 ${nextTag.label}`
+        : `清除「${layerName}」语义标签`;
+
+      const nextTags: Record<string, LayerSemanticTag> = { ...layerTags };
+      if (nextTag) {
+        nextTags[layerId] = nextTag;
+      } else {
+        delete nextTags[layerId];
+      }
+      saveCachedTemplateSemantics(computePsdFingerprint(psdDoc), nextTags);
+
+      history.applyEdit(label, (prev) => {
+        const updatedTags: Record<string, LayerSemanticTag> = { ...prev.layerTags };
+        if (nextTag) {
+          updatedTags[layerId] = nextTag;
+        } else {
+          delete updatedTags[layerId];
+        }
+
+        // If layer was marked protected (lineart/effect/background), unbind it from parts automatically
+        const isProtected = nextTag !== null && nextTag.role !== 'paint';
+        const cleanedParts = isProtected
+          ? prev.parts.map((p) =>
+              p.mappedLayerIds.includes(layerId)
+                ? { ...p, mappedLayerIds: p.mappedLayerIds.filter((id) => id !== layerId) }
+                : p,
+            )
+          : prev.parts;
+
+        return {
+          ...prev,
+          layerTags: updatedTags,
+          parts: cleanedParts,
+        };
+      });
+
+      pushToast(
+        nextTag
+          ? `已保存「${layerName}」语义标签：${nextTag.label}（已同步至模板缓存）`
+          : `已清除「${layerName}」的语义标签`,
+        2600,
+      );
+    },
+    [psdDoc, layerTags, history, pushToast],
+  );
+
+  // === Run Effect-TS Master Analysis Pipeline (auto-scans untagged PSD layers if VLM configured) ===
   const runAnalysisFor = useCallback(
     async (
       card: ColorCardImage,
       doc: PsdDocumentModel | null,
       cfg: VisionProviderConfig,
-      options?: { readonly recordInHistory?: boolean },
+      options?: {
+        readonly recordInHistory?: boolean;
+        readonly initialLayerTags?: Record<string, LayerSemanticTag>;
+      },
     ) => {
       setIsAnalyzing(true);
+      let effectiveTags: Record<string, LayerSemanticTag> =
+        options?.initialLayerTags ?? (doc ? history.present.layerTags : {});
+      if (doc && Object.keys(effectiveTags).length === 0) {
+        effectiveTags = extractInitialLayerSemantics(doc.layers);
+      }
+
+      // If VLM is configured and the PSD still has untagged pixel layers (e.g. "照片 3 副本 5"),
+      // automatically run 1-shot Contact Sheet identification first and cache it for future 0-Token reuse!
+      if (doc && isVlmConfigured(cfg)) {
+        const untaggedLayers = doc.layers.filter(
+          (l) => !l.isGroup && l.hasPixels && !effectiveTags[l.id],
+        );
+        if (untaggedLayers.length > 0) {
+          setIsIdentifyingLayers(true);
+          const layerScan = await Effect.runPromise(
+            identifyPsdLayersViaVlmEffect(cfg, doc, untaggedLayers).pipe(
+              Effect.map((data) => ({ ok: true as const, data })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, message: err.message })),
+            ),
+          );
+          setIsIdentifyingLayers(false);
+          if (layerScan.ok) {
+            effectiveTags = { ...effectiveTags, ...layerScan.data.tags };
+            saveCachedTemplateSemantics(computePsdFingerprint(doc), effectiveTags);
+          } else {
+            pushToast(`自动识别未命名 PSD 图层跳过：${layerScan.message}`, 5000);
+          }
+        }
+      }
+
       const result = await Effect.runPromise(
         runColorCardAnalysisPipeline({
           imageData: card.imageData,
           psdLayers: doc?.layers ?? [],
+          layerTags: effectiveTags,
           visionConfig: cfg,
           mode: 'auto',
         }),
       );
       setIsAnalyzing(false);
 
-      const applyNext = (prev: typeof history.present) => ({
+      const applyNext = (prev: StudioSnapshot): StudioSnapshot => ({
         ...prev,
+        layerTags: effectiveTags,
         parts: [...result.parts],
         missingColors: [...result.missingColors],
         ignoredRegions: [...result.ignoredRegions],
@@ -316,11 +534,14 @@ export function App() {
     try {
       const demoPsd = generateDemoPsdBuffer();
       const demoBlob = new Blob([demoPsd.buffer], { type: 'image/vnd.adobe.photoshop' });
-      const doc = await loadPsdFromBlob(demoPsd.fileName, demoBlob);
+      const loaded = await loadPsdFromBlob(demoPsd.fileName, demoBlob);
       const demoCard = await generateDemoColorCardBlob();
       const card = await loadColorCardFromBlob(demoCard.blob, demoCard.fileName);
       if (card) {
-        await runAnalysisFor(card, doc, visionConfig, { recordInHistory: false });
+        await runAnalysisFor(card, loaded?.doc ?? null, visionConfig, {
+          recordInHistory: false,
+          initialLayerTags: loaded?.layerTags,
+        });
       }
     } catch (err) {
       pushToast(`载入示例工程失败：${err instanceof Error ? err.message : String(err)}`, 6000);
@@ -370,49 +591,80 @@ export function App() {
   const handleApplyPartToMappedLayers = useCallback(
     (part: ColorPart) => {
       if (part.mappedLayerIds.length === 0 || part.colors.length === 0) return;
+      const layerMap = new Map((psdDoc?.layers ?? []).map((l) => [l.id, l]));
       history.applyEdit(`套用「${part.label}」渐变`, (prev) => {
         const nextMaps = { ...prev.gradientMaps };
         for (const layerId of part.mappedLayerIds) {
+          const targetLayer = layerMap.get(layerId);
           nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
             style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
             existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
+            targetLuminance: autoRange ? targetLayer?.luminanceStats : undefined,
           });
         }
         return { ...prev, gradientMaps: nextMaps };
       });
       setSelectedLayerId(part.mappedLayerIds[0]);
-      pushToast(`已将「${part.label}」渐变映射套用到 ${part.mappedLayerIds.length} 个 PSD 图层`);
+      pushToast(
+        `已将「${part.label}」渐变映射套用到 ${part.mappedLayerIds.length} 个 PSD 图层${autoRange ? '（明度自适应锚定）' : ''}`,
+      );
     },
-    [history, pushToast],
+    [psdDoc, autoRange, history, pushToast],
   );
 
   const handleBatchApplyAllMapped = useCallback(() => {
+    const layerMap = new Map((psdDoc?.layers ?? []).map((l) => [l.id, l]));
     const appliedLayerIds = new Set<string>();
+    const skippedProtectedIds = new Set<string>();
+
     for (const part of parts) {
       if (part.mappedLayerIds.length === 0 || part.colors.length === 0) continue;
       for (const layerId of part.mappedLayerIds) {
+        const tag = layerTags[layerId];
+        if (tag && tag.role !== 'paint') {
+          skippedProtectedIds.add(layerId);
+          continue;
+        }
         appliedLayerIds.add(layerId);
       }
     }
-    if (appliedLayerIds.size === 0) return;
+    if (appliedLayerIds.size === 0) {
+      pushToast(
+        skippedProtectedIds.size > 0
+          ? `未套用：所有绑定层均处于保护状态（线稿/特效/背景），请先检查图层标签`
+          : '尚无已配对的色卡部位；可先点「AI 识图层」或手动绑定图层',
+        4200,
+      );
+      return;
+    }
 
     history.applyEdit('一键套用全部渐变', (prev) => {
       const nextMaps = { ...prev.gradientMaps };
       for (const part of prev.parts) {
         if (part.mappedLayerIds.length === 0 || part.colors.length === 0) continue;
         for (const layerId of part.mappedLayerIds) {
+          const tag = prev.layerTags[layerId];
+          if (tag && tag.role !== 'paint') continue;
+          const targetLayer = layerMap.get(layerId);
           nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
             style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
             existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
+            targetLuminance: autoRange ? targetLayer?.luminanceStats : undefined,
           });
         }
       }
       return { ...prev, gradientMaps: nextMaps };
     });
-    pushToast(`一键套用完成：已为 ${appliedLayerIds.size} 个 PSD 图层生成并启用渐变映射`);
-  }, [history, parts, pushToast]);
+
+    const extraParts: string[] = [];
+    if (autoRange) extraParts.push('明度自适应锚定');
+    if (skippedProtectedIds.size > 0) extraParts.push(`已跳过 ${skippedProtectedIds.size} 个保护层`);
+    pushToast(
+      `一键套用完成：已为 ${appliedLayerIds.size} 个 PSD 图层生成渐变映射${extraParts.length > 0 ? `（${extraParts.join(' · ')}）` : ''}`,
+    );
+  }, [psdDoc, autoRange, history, parts, layerTags, pushToast]);
 
   const handlePromoteMissingToPart = useCallback(
     (cluster: MissingColorCluster) => {
@@ -426,17 +678,7 @@ export function App() {
         weight: 1,
         role: 'base',
       };
-      const mappedLayerIds = psdDoc
-        ? suggestPsdLayersForPart(
-            {
-              category: cluster.suggestedCategory,
-              subPart: cluster.suggestedLabel,
-              label: cluster.suggestedLabel,
-            },
-            psdDoc.layers,
-          )
-        : [];
-      const newPart: ColorPart = {
+      const draftPart: ColorPart = {
         id: `rescued_${Date.now().toString(36)}`,
         category: cluster.suggestedCategory,
         subPart: cluster.suggestedLabel,
@@ -445,10 +687,15 @@ export function App() {
         region: cluster.region,
         anchor: cluster.anchor,
         colors: [newColor],
-        mappedLayerIds,
+        mappedLayerIds: [],
         confidence: 0.9,
         source: 'rescued',
       };
+      const mappedLayerIds = psdDoc
+        ? (matchPartsToSemanticLayers([draftPart], psdDoc.layers, layerTags).get(draftPart.id) ?? [])
+        : [];
+      const newPart: ColorPart = { ...draftPart, mappedLayerIds };
+
       history.applyEdit(`收录遗漏色 ${cluster.hex}`, (prev) => ({
         ...prev,
         parts: [...prev.parts, newPart],
@@ -458,7 +705,7 @@ export function App() {
       setHighlightedMissingId(null);
       pushToast(`已收录遗漏色 ${cluster.hex} 为「${newPart.label}」`);
     },
-    [history, psdDoc, pushToast],
+    [history, psdDoc, layerTags, pushToast],
   );
 
   const handleRescueWasteRegion = useCallback(
@@ -763,6 +1010,7 @@ export function App() {
             ignoredRegions={ignoredRegions}
             globalNotes={globalNotes}
             psdLayers={psdDoc?.layers ?? []}
+            layerTags={layerTags}
             selectedPartId={selectedPartId}
             highlightedMissingId={highlightedMissingId}
             hasActiveStopToFill={Boolean(selectedLayerId && activeStopId && gradientMaps[selectedLayerId])}
@@ -810,7 +1058,12 @@ export function App() {
           onSelectLayer={(layerId) => {
             setSelectedLayerId(layerId);
             const layer = psdDoc?.layers.find((l) => l.id === layerId);
-            if (layer) pushToast(`已选中图层：${layer.path}`);
+            const tag = layerTags[layerId];
+            if (layer) {
+              pushToast(
+                tag ? `已选中图层：${layer.path} [${tag.label}]` : `已选中图层：${layer.path}`,
+              );
+            }
           }}
           onImportPsdFile={handleImportPsdFile}
           onLoadDemo={handleLoadDemo}
@@ -823,9 +1076,12 @@ export function App() {
           selectedLayerId={selectedLayerId}
           gradientMaps={gradientMaps}
           visibilityOverrides={visibilityOverrides}
+          layerTags={layerTags}
+          isIdentifyingLayers={isIdentifyingLayers}
           activeStopId={activeStopId}
           isPickingStopColor={eyedropperIntent.mode === 'pick-gradient-stop'}
           rampDirection={rampDirection}
+          autoRange={autoRange}
           onToggleRampDirection={() => {
             const next = rampDirection === 'light-left' ? 'dark-left' : 'light-left';
             setRampDirection(next);
@@ -836,6 +1092,19 @@ export function App() {
                 : '已切换为 PS 习惯：暗部在左 → 亮部在右',
             );
           }}
+          onToggleAutoRange={() => {
+            const next = !autoRange;
+            setAutoRange(next);
+            saveAutoRange(next);
+            pushToast(
+              next
+                ? '已开启明度自适应锚定：套用渐变时将按各层真实明度 [p5–p95] 对齐色标'
+                : '已关闭明度自适应锚定：套用渐变时使用标准 0%–100% 全局区间',
+              3200,
+            );
+          }}
+          onIdentifyLayersWithAi={handleIdentifyLayersWithAi}
+          onUpdateLayerTag={handleUpdateLayerTag}
           onSelectLayer={setSelectedLayerId}
           onToggleLayerVisibility={(layerId, nextVis) => {
             const layerName = psdDoc?.layers.find((l) => l.id === layerId)?.name ?? '图层';

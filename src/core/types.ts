@@ -39,7 +39,7 @@ export const CATEGORY_METADATA: Record<PartCategory, CategoryMeta> = {
   accessory: {
     id: 'accessory',
     label: '装饰与道具',
-    subParts: ['头饰/发饰', '蝴蝶结/丝带', '宝石/金属', '手持道具', '背景/特效'],
+    subParts: ['头饰/发饰', '蝴蝶结/丝带', '宝石/金属', '配饰/装饰', '手持道具', '背景/特效'],
   },
   other: {
     id: 'other',
@@ -149,6 +149,28 @@ export interface GradientMapConfig {
   readonly presetStyle?: GradientPresetStyle;
 }
 
+export type LayerSemanticRole = 'paint' | 'lineart' | 'effect' | 'background';
+
+export interface LayerSemanticTag {
+  readonly category: PartCategory;
+  readonly subPart: string;
+  /** Optional 1-based slot index from naming like 配饰-1 / 服饰——2 */
+  readonly slotIndex?: number;
+  readonly label: string;
+  readonly role: LayerSemanticRole;
+  readonly source: 'naming' | 'vlm' | 'manual';
+  readonly confidence: number;
+}
+
+export interface LayerLuminanceStats {
+  /** 5th percentile luminance of opaque pixels [0..1] */
+  readonly p5: number;
+  /** 50th percentile (median) luminance of opaque pixels [0..1] */
+  readonly p50: number;
+  /** 95th percentile luminance of opaque pixels [0..1] */
+  readonly p95: number;
+}
+
 export interface PsdLayerNode {
   readonly id: string;
   readonly name: string;
@@ -179,6 +201,8 @@ export interface PsdLayerNode {
   readonly previewTop: number;
   /** Quick representative hex swatch for layer list display */
   readonly dominantHex?: string;
+  /** Opaque pixel luminance distribution for Auto-Range gradient map anchoring */
+  readonly luminanceStats?: LayerLuminanceStats;
 }
 
 export interface PsdDocumentModel {

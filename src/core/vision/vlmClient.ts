@@ -1,6 +1,6 @@
 import { Duration, Effect, Schedule, Schema } from 'effect';
 import { VisionApiError, VisionSchemaError } from '../errors.ts';
-import type { PsdLayerNode, VisionProviderConfig } from '../types.ts';
+import type { LayerSemanticTag, PsdLayerNode, VisionProviderConfig } from '../types.ts';
 import { buildVisionSystemPrompt, buildVisionUserPrompt } from './prompt.ts';
 import { VlmAnalysisResponseSchema, type VlmAnalysisResponse } from './schema.ts';
 
@@ -243,9 +243,10 @@ export function requestVlmAnalysisEffect(
   config: VisionProviderConfig,
   imageData: ImageData,
   psdLayers: readonly PsdLayerNode[],
+  layerTags?: Record<string, LayerSemanticTag>,
 ): Effect.Effect<VlmAnalysisResponse, VisionApiError | VisionSchemaError> {
   const systemPrompt = buildVisionSystemPrompt();
-  const userPrompt = buildVisionUserPrompt(psdLayers);
+  const userPrompt = buildVisionUserPrompt(psdLayers, layerTags);
   const { base64, mimeType } = encodeImageForVlm(imageData, 1080);
 
   const singleAttempt = Effect.tryPromise({
