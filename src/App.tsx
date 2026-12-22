@@ -27,6 +27,10 @@ import {
 import { runColorCardAnalysisPipeline } from './core/pipeline/analyzePipeline.ts';
 import { getProcreateBlendModeLabel } from './core/psd/blendModes.ts';
 import {
+  findMatchingPartForLayerTag,
+  resolvePartColorsForLayer,
+} from './core/psd/dynamicPurposes.ts';
+import {
   extractInitialLayerSemantics,
   formatLayerNameWithPurpose,
   matchPartsToSemanticLayers,
@@ -87,6 +91,7 @@ import {
 } from './ui/components/ColorCardPanel.tsx';
 import { ExportModal } from './ui/components/ExportModal.tsx';
 import { LayerGradientPanel } from './ui/components/LayerGradientPanel.tsx';
+import type { LayerPurposeSaveMeta } from './ui/components/LayerPurposeEditor.tsx';
 import { PalettePanel } from './ui/components/PalettePanel.tsx';
 import { PsdCanvasPanel } from './ui/components/PsdCanvasPanel.tsx';
 import { TopBar } from './ui/components/TopBar.tsx';
@@ -490,11 +495,11 @@ export function App() {
     [psdDoc, visionConfig, layerTags, history, pushToast],
   );
 
-  // === Manual Semantic Layer Tag Update (persisted to Template Cache & Undo/Redo) ===
+  // === Manual Semantic Layer Tag Update (persisted to Template Cache, Auto-Paired to Color Card & Undo/Redo) ===
   const handleUpdateLayerTag = useCallback(
-    (layerId: string, nextTag: LayerSemanticTag | null) => {
+    (layerId: string, nextTag: LayerSemanticTag | null, meta?: LayerPurposeSaveMeta) => {
       if (!psdDoc) return;
-      const layerName = psdDoc.layers.find((l) => l.id === layerId)?.name ?? '图层';
+      const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
       const label = nextTag
         ? `标记「${layerName}」为 ${nextTag.label}`
         : `清除「${layerName}」语义标签`;
@@ -507,6 +512,15 @@ export function App() {
       }
       saveCachedTemplateSemantics(computePsdFingerprint(psdDoc), nextTags);
 
+      // Determine if this paint tag corresponds to a live ColorCard part (explicit pick or semantic match)
+      const explicitPart = meta?.bindPartId
+        ? parts.find((p) => p.id === meta.bindPartId) ?? null
+        : null;
+      const matchedPart =
+        nextTag && nextTag.role === 'paint'
+          ? explicitPart ?? findMatchingPartForLayerTag(nextTag, parts)
+          : null;
+
       history.applyEdit(label, (prev) => {
         const updatedTags: Record<string, LayerSemanticTag> = { ...prev.layerTags };
         if (nextTag) {
@@ -515,31 +529,63 @@ export function App() {
           delete updatedTags[layerId];
         }
 
-        // If layer was marked protected (lineart/effect/background), unbind it from parts automatically
+        // 1. Protected layer (lineart/effect/background) -> automatically unbind from all parts
         const isProtected = nextTag !== null && nextTag.role !== 'paint';
-        const cleanedParts = isProtected
-          ? prev.parts.map((p) =>
+        if (isProtected) {
+          return {
+            ...prev,
+            layerTags: updatedTags,
+            parts: prev.parts.map((p) =>
               p.mappedLayerIds.includes(layerId)
                 ? { ...p, mappedLayerIds: p.mappedLayerIds.filter((id) => id !== layerId) }
                 : p,
-            )
-          : prev.parts;
+            ),
+          };
+        }
+
+        // 2. Paint layer matching a live ColorCard part -> auto-pair cleanly for immediate 1-click fill!
+        if (nextTag && nextTag.role === 'paint') {
+          const targetPartId =
+            (meta?.bindPartId && prev.parts.some((p) => p.id === meta.bindPartId)
+              ? meta.bindPartId
+              : null) ?? findMatchingPartForLayerTag(nextTag, prev.parts)?.id;
+
+          if (targetPartId) {
+            return {
+              ...prev,
+              layerTags: updatedTags,
+              parts: prev.parts.map((p) => {
+                if (p.id === targetPartId) {
+                  return p.mappedLayerIds.includes(layerId)
+                    ? p
+                    : { ...p, mappedLayerIds: [...p.mappedLayerIds, layerId] };
+                }
+                return p.mappedLayerIds.includes(layerId)
+                  ? { ...p, mappedLayerIds: p.mappedLayerIds.filter((id) => id !== layerId) }
+                  : p;
+              }),
+            };
+          }
+        }
 
         return {
           ...prev,
           layerTags: updatedTags,
-          parts: cleanedParts,
         };
       });
 
-      pushToast(
-        nextTag
-          ? `已保存「${layerName}」语义标签：${nextTag.label}（已同步至模板缓存）`
-          : `已清除「${layerName}」的语义标签`,
-        2600,
-      );
+      if (!nextTag) {
+        pushToast(`已清除「${layerName}」的语义标签`, 2600);
+      } else if (matchedPart) {
+        pushToast(
+          `已将「${layerName}」设为「${nextTag.label}」并自动配对至色卡「${matchedPart.label}」，点「一键套用」即可填色`,
+          3800,
+        );
+      } else {
+        pushToast(`已保存「${layerName}」语义标签：${nextTag.label}（已同步至模板缓存）`, 2600);
+      }
     },
-    [psdDoc, layerTags, history, pushToast],
+    [psdDoc, layerStack.uiLayers, layerTags, parts, history, pushToast],
   );
 
   // === Run Effect-TS Master Analysis Pipeline (auto-scans untagged PSD layers if VLM configured) ===
@@ -695,12 +741,13 @@ export function App() {
   const handleApplyPartToMappedLayers = useCallback(
     (part: ColorPart) => {
       if (part.mappedLayerIds.length === 0 || part.colors.length === 0) return;
-      const layerMap = new Map((psdDoc?.layers ?? []).map((l) => [l.id, l]));
+      const layerMap = new Map(layerStack.uiLayers.map((l) => [l.id, l]));
       history.applyEdit(`套用「${part.label}」渐变`, (prev) => {
         const nextMaps = { ...prev.gradientMaps };
         for (const layerId of part.mappedLayerIds) {
           const targetLayer = layerMap.get(layerId);
-          nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
+          const effectiveColors = resolvePartColorsForLayer(part, prev.layerTags[layerId]);
+          nextMaps[layerId] = synthesizeGradientMapFromColors(effectiveColors, {
             style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
             existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
@@ -714,11 +761,11 @@ export function App() {
         `已将「${part.label}」渐变映射套用到 ${part.mappedLayerIds.length} 个 PSD 图层${autoRange ? '（明度自适应锚定）' : ''}`,
       );
     },
-    [psdDoc, autoRange, history, pushToast],
+    [layerStack.uiLayers, autoRange, history, pushToast],
   );
 
   const handleBatchApplyAllMapped = useCallback(() => {
-    const layerMap = new Map((psdDoc?.layers ?? []).map((l) => [l.id, l]));
+    const layerMap = new Map(layerStack.uiLayers.map((l) => [l.id, l]));
     const appliedLayerIds = new Set<string>();
     const skippedProtectedIds = new Set<string>();
 
@@ -751,7 +798,8 @@ export function App() {
           const tag = prev.layerTags[layerId];
           if (tag && tag.role !== 'paint') continue;
           const targetLayer = layerMap.get(layerId);
-          nextMaps[layerId] = synthesizeGradientMapFromColors(part.colors, {
+          const effectiveColors = resolvePartColorsForLayer(part, tag);
+          nextMaps[layerId] = synthesizeGradientMapFromColors(effectiveColors, {
             style: prev.gradientMaps[layerId]?.presetStyle ?? 'natural',
             sourcePartId: part.id,
             existingStrength: prev.gradientMaps[layerId]?.strength ?? 1,
@@ -768,7 +816,7 @@ export function App() {
     pushToast(
       `一键套用完成：已为 ${appliedLayerIds.size} 个 PSD 图层生成渐变映射${extraParts.length > 0 ? `（${extraParts.join(' · ')}）` : ''}`,
     );
-  }, [psdDoc, autoRange, history, parts, layerTags, pushToast]);
+  }, [layerStack.uiLayers, autoRange, history, parts, layerTags, pushToast]);
 
   const handlePromoteMissingToPart = useCallback(
     (cluster: MissingColorCluster) => {

@@ -15,13 +15,19 @@ import {
   PROCREATE_BLEND_MODES,
 } from '../psd/blendModes.ts';
 import {
+  buildDynamicPurposesFromParts,
+  collectDynamicSubPartSuggestions,
+  findMatchingPartForLayerTag,
+  resolvePartColorsForLayer,
+} from '../psd/dynamicPurposes.ts';
+import {
   getEffectiveLeafOrderTopToBottom,
   insertLayerIdAbove,
   moveLayerIdInOrder,
   resolveEffectiveLayerStack,
 } from '../psd/layerStack.ts';
 import { exportBakedPsdBufferCore, parsePsdBufferCore } from '../psd/psdCore.ts';
-import type { ColorPart, PsdDocumentModel } from '../types.ts';
+import type { ColorPart, LayerSemanticTag, PsdDocumentModel } from '../types.ts';
 import { buildVisionSystemPrompt } from '../vision/prompt.ts';
 import { buildGeminiGenerationConfig } from '../vision/vlmClient.ts';
 
@@ -588,5 +594,93 @@ describe('Open Sub-Parts & Per-Swatch Free-Text Labels (no hardcoded 主色/亮/
     // Order stays 上 -> 中 -> 下 even though 中 became darker than 下!
     expect(updated.colors.map((c) => c.label)).toEqual(['上', '中', '下']);
     expect(updated.colors[1].hex).toBe('#223366');
+  });
+
+  it('syncs dynamically named color parts & individual color dots into right-side purpose options, auto-matches, and resolves per-dot 1-click fill colors', () => {
+    const cornerPart: ColorPart = {
+      id: 'p_corner',
+      category: 'body',
+      subPart: '眼尾与眼角',
+      label: '眼尾 and 眼角',
+      notes: '粉蓝分半',
+      region: { x: 0.7, y: 0.25, width: 0.1, height: 0.1 },
+      anchor: { x: 0.75, y: 0.3 },
+      colors: [
+        { hex: '#F4C4DF', r: 244, g: 196, b: 223, lightness: 0.85, point: { x: 0.73, y: 0.3 }, weight: 0.5, role: 'base', label: '眼尾' },
+        { hex: '#C3E2F8', r: 195, g: 226, b: 248, lightness: 0.88, point: { x: 0.77, y: 0.3 }, weight: 0.5, role: 'highlight', label: '眼角' },
+      ],
+      mappedLayerIds: [],
+      confidence: 0.95,
+      source: 'vlm',
+    };
+    const eyePart: ColorPart = {
+      id: 'p_eye1',
+      category: 'body',
+      subPart: '从上到下',
+      label: '眼睛1',
+      notes: '从上到下',
+      region: { x: 0.08, y: 0.25, width: 0.28, height: 0.1 },
+      anchor: { x: 0.2, y: 0.3 },
+      colors: [
+        { hex: '#B8C3F0', r: 184, g: 195, b: 240, lightness: 0.81, point: { x: 0.12, y: 0.3 }, weight: 0.33, role: 'shadow', label: '上' },
+        { hex: '#CBE2F8', r: 203, g: 226, b: 248, lightness: 0.89, point: { x: 0.2, y: 0.3 }, weight: 0.33, role: 'base', label: '中' },
+        { hex: '#E8ECFB', r: 232, g: 236, b: 251, lightness: 0.94, point: { x: 0.28, y: 0.3 }, weight: 0.33, role: 'highlight', label: '下' },
+      ],
+      mappedLayerIds: [],
+      confidence: 0.96,
+      source: 'vlm',
+    };
+
+    const parts = [eyePart, cornerPart];
+
+    // 1. Dynamic right-side purpose options include BOTH whole parts AND named single dots!
+    const dynOpts = buildDynamicPurposesFromParts(parts);
+    expect(dynOpts.map((o) => o.label)).toEqual([
+      '眼睛1',
+      '眼睛1·上',
+      '眼睛1·中',
+      '眼睛1·下',
+      '眼尾 and 眼角',
+      '眼尾 and 眼角·眼尾',
+      '眼尾 and 眼角·眼角',
+    ]);
+    expect(dynOpts.find((o) => o.label === '眼睛1')?.slotIndex).toBe(1);
+
+    // 2. Dynamic datalist suggestions put live color-card terms ahead of static defaults
+    const bodySuggestions = collectDynamicSubPartSuggestions(parts, 'body');
+    expect(bodySuggestions.slice(0, 8)).toEqual(
+      expect.arrayContaining(['眼睛1', '从上到下', '上', '眼睛1·上', '中', '下']),
+    );
+    expect(bodySuggestions).toContain('眼尾');
+    expect(bodySuggestions).toContain('眼角');
+
+    // 3. Auto-matching a layer tagged with a live dot name finds the exact parent ColorPart
+    const tailLayerTag: LayerSemanticTag = {
+      category: 'body',
+      subPart: '眼尾',
+      label: '眼尾 and 眼角·眼尾',
+      role: 'paint',
+      source: 'manual',
+      confidence: 1,
+    };
+    const matched = findMatchingPartForLayerTag(tailLayerTag, parts);
+    expect(matched?.id).toBe('p_corner');
+
+    // 4. 1-click fill resolves ONLY the pink 眼尾 dot for the 眼尾 layer, while whole-part layer gets all 3 colors!
+    const tailColors = resolvePartColorsForLayer(cornerPart, tailLayerTag);
+    expect(tailColors).toHaveLength(1);
+    expect(tailColors[0].hex).toBe('#F4C4DF');
+
+    const wholeEyeTag: LayerSemanticTag = {
+      category: 'body',
+      subPart: '从上到下',
+      slotIndex: 1,
+      label: '眼睛1',
+      role: 'paint',
+      source: 'manual',
+      confidence: 1,
+    };
+    const wholeColors = resolvePartColorsForLayer(eyePart, wholeEyeTag);
+    expect(wholeColors).toHaveLength(3);
   });
 });

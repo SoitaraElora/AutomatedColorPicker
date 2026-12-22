@@ -462,10 +462,16 @@ export function matchPartsToSemanticLayers(
     return assignments;
   }
 
-  // Pass 1: High-precision exact (category + subPart + optional slotIndex) matches
+  // Pass 1: High-precision exact (category + subPart + custom label + named dot + optional slotIndex) matches
   for (const part of parts) {
     const partSlot = extractPartSlotIndex(part);
-    const partTokens = tokenizeLayerName(`${part.subPart} ${part.label}`).join(' ');
+    const dotLabelsJoined = part.colors
+      .map((c) => c.label?.trim() ?? '')
+      .filter(Boolean)
+      .join(' ');
+    const partTokens = tokenizeLayerName(`${part.subPart} ${part.label} ${dotLabelsJoined}`).join(' ');
+    const pLabelNorm = part.label.trim().toLowerCase();
+    const pSubNorm = part.subPart.trim().toLowerCase();
 
     const candidates: { layerId: string; score: number }[] = [];
     for (const layer of paintableLayers) {
@@ -473,17 +479,31 @@ export function matchPartsToSemanticLayers(
       if (!tag) continue;
 
       let score = 0;
+      const tagLabelNorm = tag.label.trim().toLowerCase();
+      const tagSubNorm = tag.subPart.trim().toLowerCase();
 
       // Exact category match
       if (tag.category === part.category) {
         score += 10;
       }
 
-      // Exact subPart match (e.g. 前发 === 前发, 挑染 === 挑染, 蝴蝶结/丝带 === 蝴蝶结/丝带)
-      if (tag.subPart === part.subPart) {
+      // Direct match to live color-card label or named dot (e.g. "眼睛1", "眼睛1·上", "眼尾与眼角·眼尾")
+      if (
+        pLabelNorm &&
+        (tagLabelNorm === pLabelNorm || tagLabelNorm.startsWith(`${pLabelNorm}·`))
+      ) {
+        score += 30;
+      } else if (tagSubNorm && pSubNorm && tagSubNorm === pSubNorm) {
+        score += 22;
+      } else if (
+        part.colors.some((c) => {
+          const dl = c.label?.trim().toLowerCase();
+          return Boolean(dl) && (dl === tagSubNorm || dl === tagLabelNorm);
+        })
+      ) {
         score += 22;
       } else {
-        // Fuzzy token intersection between tag label/subPart and part label/subPart
+        // Fuzzy token intersection between tag label/subPart and part label/subPart/dot-labels
         const tagTokens = tokenizeLayerName(`${tag.subPart} ${tag.label}`);
         for (const t of tagTokens) {
           if (t.length >= 1 && !/^\d+$/.test(t) && partTokens.includes(t)) {

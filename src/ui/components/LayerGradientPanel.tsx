@@ -53,6 +53,7 @@ import {
   PROCREATE_BLEND_GROUPS,
   PROCREATE_BLEND_MODES,
 } from '../../core/psd/blendModes.ts';
+import { buildDynamicPurposesFromParts } from '../../core/psd/dynamicPurposes.ts';
 import { formatLayerPurposeLabel } from '../../core/psd/layerSemantics.ts';
 import type { EffectiveLayerNode } from '../../core/psd/layerStack.ts';
 import {
@@ -68,7 +69,7 @@ import {
   type PsdDocumentModel,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
-import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
+import { LayerPurposeEditor, type LayerPurposeSaveMeta } from './LayerPurposeEditor.tsx';
 
 interface LayerGradientPanelProps {
   readonly doc: PsdDocumentModel | null;
@@ -85,7 +86,11 @@ interface LayerGradientPanelProps {
   readonly onToggleRampDirection: () => void;
   readonly onToggleAutoRange: () => void;
   readonly onIdentifyLayersWithAi: (scanAll?: boolean) => void;
-  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
+  readonly onUpdateLayerTag: (
+    layerId: string,
+    next: LayerSemanticTag | null,
+    meta?: LayerPurposeSaveMeta,
+  ) => void;
   readonly onSelectLayer: (layerId: string) => void;
   readonly onToggleLayerVisibility: (layerId: string, nextVisible: boolean) => void;
   readonly onCreateLayer: () => void;
@@ -160,6 +165,7 @@ function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
 
 interface SortableLayerRowProps {
   readonly layer: EffectiveLayerNode;
+  readonly colorParts: readonly ColorPart[];
   readonly isSelected: boolean;
   readonly gm: GradientMapConfig | undefined;
   readonly tag: LayerSemanticTag | undefined;
@@ -168,13 +174,14 @@ interface SortableLayerRowProps {
   readonly onSelect: () => void;
   readonly onToggleVisibility: () => void;
   readonly onToggleTagEditor: () => void;
-  readonly onSaveTag: (next: LayerSemanticTag) => void;
+  readonly onSaveTag: (next: LayerSemanticTag, meta?: LayerPurposeSaveMeta) => void;
   readonly onClearTag: () => void;
   readonly onCancelTag: () => void;
 }
 
 function SortableLayerRow({
   layer,
+  colorParts,
   isSelected,
   gm,
   tag,
@@ -319,6 +326,7 @@ function SortableLayerRow({
           key={layer.id}
           layer={layer}
           existingTag={tag}
+          colorParts={colorParts}
           onSave={onSaveTag}
           onClear={onClearTag}
           onCancel={onCancelTag}
@@ -573,6 +581,7 @@ export function LayerGradientPanel({
                 <SortableLayerRow
                   key={layer.id}
                   layer={layer}
+                  colorParts={parts}
                   isSelected={layer.id === selectedLayerId}
                   gm={gradientMaps[layer.id]}
                   tag={layerTags[layer.id]}
@@ -581,8 +590,8 @@ export function LayerGradientPanel({
                   onSelect={() => onSelectLayer(layer.id)}
                   onToggleVisibility={() => onToggleLayerVisibility(layer.id, layer.hidden)}
                   onToggleTagEditor={() => toggleTagEditor(layer.id)}
-                  onSaveTag={(nextTag) => {
-                    onUpdateLayerTag(layer.id, nextTag);
+                  onSaveTag={(nextTag, meta) => {
+                    onUpdateLayerTag(layer.id, nextTag, meta);
                     setEditingTagLayerId(null);
                   }}
                   onClearTag={() => {
@@ -750,34 +759,75 @@ export function LayerGradientPanel({
           </div>
         ) : (
           <>
-            {/* Quick-fill from any recognized ColorCard Part */}
+            {/* Quick-fill from any recognized ColorCard Part OR individual named color dot */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <select
-                className="layer-bind-select"
-                value={activeConfig?.sourcePartId ?? ''}
-                aria-label="从色卡部位快速填充渐变"
-                onChange={(e) => {
-                  const p = parts.find((item) => item.id === e.target.value);
-                  if (p) {
-                    applyPartPreset(
-                      p,
-                      activeConfig?.presetStyle ?? 'natural',
-                      `套用「${p.label}」渐变`,
-                    );
-                  }
-                }}
-              >
-                <option value="">
-                  {parts.length > 0
-                    ? `套用色卡部位到「${selectedLayer.name}」…`
-                    : '识别色卡后可一键导入色阶…'}
-                </option>
-                {parts.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.subPart} · {p.label} ({p.colors.length}色)
-                  </option>
-                ))}
-              </select>
+              {(() => {
+                const dynOptions = buildDynamicPurposesFromParts(parts);
+                const wholeOpts = dynOptions.filter((o) => !o.isSingleDot);
+                const dotOpts = dynOptions.filter((o) => o.isSingleDot);
+                return (
+                  <select
+                    id="select-layer-quick-apply-part"
+                    className="layer-bind-select"
+                    value={activeConfig?.sourcePartId ? `part:${activeConfig.sourcePartId}` : ''}
+                    aria-label="从色卡部位或命名色点快速填充渐变"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      const picked = dynOptions.find((o) => o.id === val);
+                      if (!picked) return;
+                      const parentPart = parts.find((item) => item.id === picked.partId);
+                      if (!parentPart) return;
+                      if (picked.isSingleDot && picked.colorIndex !== undefined) {
+                        const singleColor = parentPart.colors[picked.colorIndex];
+                        if (!singleColor) return;
+                        const next = synthesizeGradientMapFromColors([singleColor], {
+                          style: activeConfig?.presetStyle ?? 'natural',
+                          sourcePartId: parentPart.id,
+                          existingStrength: activeConfig?.strength ?? 1,
+                          targetLuminance: autoRange ? selectedLayer.luminanceStats : undefined,
+                        });
+                        onUpdateGradientMap(
+                          selectedLayer.id,
+                          next,
+                          `套用「${picked.displayText}」单点渐变`,
+                        );
+                        onSetActiveStopId(next.stops[Math.floor(next.stops.length / 2)]?.id ?? null);
+                      } else {
+                        applyPartPreset(
+                          parentPart,
+                          activeConfig?.presetStyle ?? 'natural',
+                          `套用「${parentPart.label}」渐变`,
+                        );
+                      }
+                    }}
+                  >
+                    <option value="">
+                      {parts.length > 0
+                        ? `套用色卡部位/色点到「${selectedLayer.name}」…`
+                        : '识别色卡后可一键导入色阶…'}
+                    </option>
+                    {wholeOpts.length > 0 && (
+                      <optgroup label="整组色卡部位">
+                        {wholeOpts.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.displayText} ({opt.colorsCount}色)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {dotOpts.length > 0 && (
+                      <optgroup label="单个命名色点">
+                        {dotOpts.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.displayText} ({opt.hex})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                );
+              })()}
 
               {!activeConfig && (
                 <button

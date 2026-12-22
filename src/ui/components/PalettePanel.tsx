@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { getContrastInk } from '../../core/color/oklab.ts';
+import { collectDynamicSubPartSuggestions } from '../../core/psd/dynamicPurposes.ts';
 import { formatLayerNameWithPurpose } from '../../core/psd/layerSemantics.ts';
 import {
   CATEGORY_METADATA,
@@ -27,7 +28,7 @@ import {
   type PsdLayerNode,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
-import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
+import { LayerPurposeEditor, type LayerPurposeSaveMeta } from './LayerPurposeEditor.tsx';
 
 interface PalettePanelProps {
   readonly parts: readonly ColorPart[];
@@ -48,7 +49,11 @@ interface PalettePanelProps {
     label: string,
     options?: EditOptions,
   ) => void;
-  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
+  readonly onUpdateLayerTag: (
+    layerId: string,
+    next: LayerSemanticTag | null,
+    meta?: LayerPurposeSaveMeta,
+  ) => void;
   readonly onDeletePart: (partId: string) => void;
   readonly onRemoveColorFromPart: (partId: string, hexIndex: number) => void;
   readonly onStartAddColorEyedropper: (partId: string, label: string) => void;
@@ -298,7 +303,7 @@ export function PalettePanel({
                           }
                         />
                         <datalist id={`palette-subpart-list-${part.category}`}>
-                          {CATEGORY_METADATA[part.category].subParts.map((sp) => (
+                          {collectDynamicSubPartSuggestions(parts, part.category).map((sp) => (
                             <option key={sp} value={sp} />
                           ))}
                         </datalist>
@@ -466,8 +471,9 @@ export function PalettePanel({
                                 key={primaryLayer.id}
                                 layer={primaryLayer}
                                 existingTag={layerTags[primaryLayer.id]}
-                                onSave={(nextTag) => {
-                                  onUpdateLayerTag(primaryLayer.id, nextTag);
+                                colorParts={parts}
+                                onSave={(nextTag, meta) => {
+                                  onUpdateLayerTag(primaryLayer.id, nextTag, meta);
                                   setEditingPurposeKey(null);
                                 }}
                                 onClear={() => {

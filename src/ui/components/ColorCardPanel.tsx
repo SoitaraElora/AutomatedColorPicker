@@ -36,6 +36,7 @@ import {
 import { getColorDotKey, resolveDotDisplayLabel } from '../../core/color/dotLabels.ts';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
+import { collectDynamicSubPartSuggestions } from '../../core/psd/dynamicPurposes.ts';
 import { formatLayerNameWithPurpose } from '../../core/psd/layerSemantics.ts';
 import {
   CATEGORY_METADATA,
@@ -52,7 +53,7 @@ import {
   type SampledColor,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
-import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
+import { LayerPurposeEditor, type LayerPurposeSaveMeta } from './LayerPurposeEditor.tsx';
 
 export type EyedropperIntent =
   | { readonly mode: 'idle' }
@@ -84,7 +85,11 @@ interface ColorCardPanelProps {
   ) => void;
   readonly onChangeGlobalNotes?: (notes: string) => void;
   readonly onDeletePart?: (partId: string) => void;
-  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
+  readonly onUpdateLayerTag: (
+    layerId: string,
+    next: LayerSemanticTag | null,
+    meta?: LayerPurposeSaveMeta,
+  ) => void;
   readonly onCommitPinColorAdjustment: (adjustment: PinColorAdjustmentInput) => void;
   readonly onDeletePinColor: (deletion: PinColorDeletionInput) => void;
   readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
@@ -1763,9 +1768,11 @@ export function ColorCardPanel({
                                         }
                                       />
                                       <datalist id={datalistId}>
-                                        {CATEGORY_METADATA[part.category].subParts.map((sp) => (
-                                          <option key={sp} value={sp} />
-                                        ))}
+                                        {collectDynamicSubPartSuggestions(parts, part.category).map(
+                                          (sp) => (
+                                            <option key={sp} value={sp} />
+                                          ),
+                                        )}
                                       </datalist>
                                     </label>
                                   </div>
@@ -1870,8 +1877,9 @@ export function ColorCardPanel({
                                       key={editingFsLayer.id}
                                       layer={editingFsLayer}
                                       existingTag={layerTags[editingFsLayer.id]}
-                                      onSave={(nextTag) => {
-                                        onUpdateLayerTag(editingFsLayer.id, nextTag);
+                                      colorParts={parts}
+                                      onSave={(nextTag, meta) => {
+                                        onUpdateLayerTag(editingFsLayer.id, nextTag, meta);
                                         setEditingFsLayerId(null);
                                       }}
                                       onClear={() => {
