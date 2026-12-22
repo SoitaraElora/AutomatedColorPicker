@@ -3,8 +3,10 @@ import { Image as ImageIcon, Layers, Palette } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applyPartColorAdjustmentToSnapshot,
+  applyPartColorDeletionToSnapshot,
   countLayersUsingPartColor,
   type PinColorAdjustmentInput,
+  type PinColorDeletionInput,
 } from './core/color/adjustColorSync.ts';
 import { synthesizeGradientMapFromColors } from './core/color/gradient.ts';
 import { buildProcreateSwatchesFile } from './core/color/procreateSwatches.ts';
@@ -990,6 +992,42 @@ export function App() {
     [parts, gradientMaps, psdDoc, autoRange, history, pushToast],
   );
 
+  const handleDeletePinColor = useCallback(
+    (deletion: PinColorDeletionInput) => {
+      const psdLayers = psdDoc?.layers ?? [];
+      const preview = applyPartColorDeletionToSnapshot(
+        history.present,
+        deletion,
+        psdLayers,
+        autoRange,
+      );
+      if (preview.nextSnapshot === history.present) return;
+
+      const label = preview.deletedWholePart
+        ? `删除识别部位「${preview.partLabel}」`
+        : `移除「${preview.partLabel}」色块 ${preview.deletedHex}`;
+
+      history.applyEdit(
+        label,
+        (prev) =>
+          applyPartColorDeletionToSnapshot(prev, deletion, psdLayers, autoRange).nextSnapshot,
+      );
+
+      if (preview.deletedWholePart) {
+        setSelectedPartId((cur) => (cur === deletion.partId ? null : cur));
+        pushToast(`已删除识别部位「${preview.partLabel}」(${preview.deletedHex})，可点击撤回还原`, 3600);
+      } else {
+        pushToast(
+          preview.syncedLayerCount > 0
+            ? `已移除「${preview.partLabel}」色块 ${preview.deletedHex}，并同步更新 ${preview.syncedLayerCount} 个已用 PSD 图层`
+            : `已移除「${preview.partLabel}」色块 ${preview.deletedHex}（可撤回）`,
+          3600,
+        );
+      }
+    },
+    [history, psdDoc, autoRange, pushToast],
+  );
+
   return (
     <div className="studio-app">
       <TopBar
@@ -1039,6 +1077,7 @@ export function App() {
               }
             }}
             onCommitPinColorAdjustment={handleCommitPinColorAdjustment}
+            onDeletePinColor={handleDeletePinColor}
             onPromoteMissingToPart={handlePromoteMissingToPart}
             onSampleComplete={handleCardSampleComplete}
             onImportCardFile={handleImportCardFile}

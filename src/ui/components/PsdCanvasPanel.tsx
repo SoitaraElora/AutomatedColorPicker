@@ -2,6 +2,7 @@ import {
   Columns2,
   Eye,
   FolderInput,
+  GripVertical,
   Maximize,
   MousePointerClick,
   Wand2,
@@ -36,6 +37,8 @@ export function PsdCanvasPanel({
   onImportPsdFile,
   onLoadDemo,
 }: PsdCanvasPanelProps) {
+  const stageSectionRef = useRef<HTMLElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement>(null);
   const origCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -45,6 +48,8 @@ export function PsdCanvasPanel({
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [toolbarOffset, setToolbarOffset] = useState({ x: 0, y: 0 });
+  const [draggingToolbar, setDraggingToolbar] = useState(false);
   const [mat, setMat] = useState<MatBackdrop>('checker');
   const [pickLayerMode, setPickLayerMode] = useState(true);
   const [splitCompare, setSplitCompare] = useState(false);
@@ -201,8 +206,52 @@ export function PsdCanvasPanel({
     window.addEventListener('pointerup', onUp);
   };
 
+  const handleToolbarDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const sectionEl = stageSectionRef.current;
+    const barEl = toolbarRef.current;
+    if (!sectionEl || !barEl) return;
+
+    const stageRect = sectionEl.getBoundingClientRect();
+    const barRect = barEl.getBoundingClientRect();
+    const halfSlackX = Math.max(0, (stageRect.width - barRect.width) / 2 - 8);
+    const minX = -halfSlackX;
+    const maxX = halfSlackX;
+    const minY = -4;
+    const maxY = Math.max(0, stageRect.height - barRect.height - 46);
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const originX = toolbarOffset.x;
+    const originY = toolbarOffset.y;
+    const pointerId = e.pointerId;
+    setDraggingToolbar(true);
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const nextX = Math.max(minX, Math.min(maxX, originX + (ev.clientX - startClientX)));
+      const nextY = Math.max(minY, Math.min(maxY, originY + (ev.clientY - startClientY)));
+      setToolbarOffset({ x: Math.round(nextX), y: Math.round(nextY) });
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      setDraggingToolbar(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
   return (
-    <section className="pane pane-center" aria-label="PSD 实时填色预览画布">
+    <section ref={stageSectionRef} className="pane pane-center" aria-label="PSD 实时填色预览画布">
       <input
         ref={psdInputRef}
         type="file"
@@ -216,7 +265,25 @@ export function PsdCanvasPanel({
       />
 
       {doc && (
-        <div className="psd-stage-toolbar">
+        <div
+          ref={toolbarRef}
+          className={`psd-stage-toolbar ${draggingToolbar ? 'dragging' : ''}`}
+          style={{
+            transform: `translate3d(calc(-50% + ${toolbarOffset.x}px), ${toolbarOffset.y}px, 0)`,
+          }}
+        >
+          <div
+            id="psd-toolbar-drag-handle"
+            className={`toolbar-drag-handle ${draggingToolbar ? 'dragging' : ''}`}
+            onPointerDown={handleToolbarDragStart}
+            onDoubleClick={() => setToolbarOffset({ x: 0, y: 0 })}
+            title="按住拖动悬浮栏位置 · 双击回到顶部居中"
+            role="button"
+            aria-label="拖动悬浮工具栏"
+          >
+            <GripVertical size={13} />
+          </div>
+          <span className="toolbar-divider" />
           <button
             type="button"
             className="btn btn-icon-sm btn-ghost"

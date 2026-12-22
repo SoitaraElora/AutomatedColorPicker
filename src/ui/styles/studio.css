@@ -802,6 +802,38 @@ button {
   color: var(--ink-primary);
 }
 
+/* Fullscreen Drag-to-Trash Drop Zone for Deleting a Recognized Color */
+.card-fs-trash-zone {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: 999px;
+  background: rgba(34, 18, 20, 0.92);
+  border: 1.5px dashed rgba(228, 105, 110, 0.72);
+  color: #f4b2b5;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(10px);
+  z-index: 26;
+  pointer-events: none;
+  transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.card-fs-trash-zone.armed {
+  transform: translateX(-50%) scale(1.08);
+  background: rgba(196, 46, 56, 0.96);
+  border-style: solid;
+  border-color: #ffd3d6;
+  color: #ffffff;
+  box-shadow: 0 0 0 6px rgba(228, 105, 110, 0.34), 0 14px 36px rgba(0, 0, 0, 0.78);
+}
+
 /* Magnified Eyedropper Loupe (offset upward for Apple Pencil / finger clarity on iPad) */
 .eyedropper-loupe {
   position: absolute;
@@ -1171,6 +1203,36 @@ button {
   backdrop-filter: blur(12px);
   z-index: 14;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  user-select: none;
+}
+
+.psd-stage-toolbar.dragging {
+  border-color: var(--accent);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.65);
+}
+
+.toolbar-drag-handle {
+  width: 22px;
+  height: 26px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-muted);
+  cursor: grab;
+  touch-action: none;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.toolbar-drag-handle:hover {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.toolbar-drag-handle.dragging {
+  cursor: grabbing;
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .toolbar-divider {

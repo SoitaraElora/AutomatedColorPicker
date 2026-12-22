@@ -9,6 +9,7 @@ import {
   Plus,
   RotateCcw,
   Tag,
+  Trash2,
   Upload,
   X,
   ZoomIn,
@@ -25,6 +26,7 @@ import { createPortal } from 'react-dom';
 import {
   countLayersUsingPartColor,
   type PinColorAdjustmentInput,
+  type PinColorDeletionInput,
 } from '../../core/color/adjustColorSync.ts';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
@@ -62,6 +64,7 @@ interface ColorCardPanelProps {
   readonly onSetEyedropperIntent: (intent: EyedropperIntent) => void;
   readonly onSelectPart: (partId: string) => void;
   readonly onCommitPinColorAdjustment: (adjustment: PinColorAdjustmentInput) => void;
+  readonly onDeletePinColor: (deletion: PinColorDeletionInput) => void;
   readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
   readonly onSampleComplete: (
     point: NormalizedPoint,
@@ -246,6 +249,7 @@ export function ColorCardPanel({
   onSetEyedropperIntent,
   onSelectPart,
   onCommitPinColorAdjustment,
+  onDeletePinColor,
   onPromoteMissingToPart,
   onSampleComplete,
   onImportCardFile,
@@ -256,6 +260,7 @@ export function ColorCardPanel({
   const [showWaste, setShowWaste] = useState(true);
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
   const [pendingAdjust, setPendingAdjust] = useState<PendingPinAdjustment | null>(null);
+  const [isOverTrash, setIsOverTrash] = useState(false);
 
   // Fullscreen zoom/pan viewport state
   const [fsZoom, setFsZoom] = useState(1);
@@ -265,6 +270,7 @@ export function ColorCardPanel({
   const frameRef = useRef<HTMLDivElement>(null);
   const fsViewportRef = useRef<HTMLDivElement>(null);
   const fsFrameRef = useRef<HTMLDivElement>(null);
+  const trashZoneRef = useRef<HTMLDivElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -296,6 +302,7 @@ export function ColorCardPanel({
     activeGestureCleanupRef.current?.();
     activeGestureCleanupRef.current = null;
     setLoupe(null);
+    setIsOverTrash(false);
     setPendingAdjust(null);
   };
 
@@ -460,6 +467,13 @@ export function ColorCardPanel({
     let latestX = startX;
     let latestY = startY;
     let activated = false;
+    let overTrash = false;
+
+    const checkHitTrash = (cx: number, cy: number): boolean => {
+      if (!inFullscreen || !trashZoneRef.current) return false;
+      const r = trashZoneRef.current.getBoundingClientRect();
+      return cx >= r.left - 14 && cx <= r.right + 14 && cy >= r.top - 14 && cy <= r.bottom + 14;
+    };
 
     // If this exact pin already has an unconfirmed adjustment, allow immediate fine-tune dragging!
     const isRefiningSamePin =
@@ -540,6 +554,15 @@ export function ColorCardPanel({
         return;
       }
       ev.preventDefault();
+      const hitTrash = checkHitTrash(ev.clientX, ev.clientY);
+      if (hitTrash !== overTrash) {
+        overTrash = hitTrash;
+        setIsOverTrash(hitTrash);
+      }
+      if (hitTrash) {
+        setLoupe(null);
+        return;
+      }
       updateLiveSample(ev.clientX, ev.clientY);
     };
 
@@ -547,8 +570,15 @@ export function ColorCardPanel({
       if (ev.pointerId !== pointerId) return;
       cleanup();
       if (activated) {
+        const droppedOnTrash = overTrash || checkHitTrash(ev.clientX, ev.clientY);
         setLoupe(null);
-        setPendingAdjust((cur) => (cur ? { ...cur, isDragging: false } : null));
+        setIsOverTrash(false);
+        if (droppedOnTrash) {
+          setPendingAdjust(null);
+          onDeletePinColor({ partId: target.partId, colorIndex: target.colorIndex });
+        } else {
+          setPendingAdjust((cur) => (cur ? { ...cur, isDragging: false } : null));
+        }
         // Clear click suppression right after the browser dispatches the synthetic click
         window.setTimeout(() => {
           suppressNextClickRef.current = false;
@@ -758,6 +788,22 @@ export function ColorCardPanel({
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            id="btn-delete-pin-color"
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ color: '#f4a1a5' }}
+            onClick={() => {
+              const targetPartId = pendingAdjust.partId;
+              const targetColorIdx = pendingAdjust.colorIndex;
+              cancelPendingAdjust();
+              onDeletePinColor({ partId: targetPartId, colorIndex: targetColorIdx });
+            }}
+            title="删除这个识别颜色（可撤回）"
+          >
+            <Trash2 size={12} />
+            <span>删除此色</span>
+          </button>
           <button
             id="btn-cancel-pin-adjust"
             type="button"
@@ -1114,6 +1160,19 @@ export function ColorCardPanel({
                   <div className="loupe-hex">{loupe.hex}</div>
                 </div>
               )}
+
+              {/* Floating Trash Drop Zone visible while dragging a color pin in fullscreen */}
+              {pendingAdjust?.isDragging && (
+                <div
+                  ref={trashZoneRef}
+                  id="card-fs-trash-zone"
+                  className={`card-fs-trash-zone ${isOverTrash ? 'armed' : ''}`}
+                  aria-label="拖到此处删除该识别颜色"
+                >
+                  <Trash2 size={18} />
+                  <span>{isOverTrash ? '松手删除这个识别颜色' : '拖到此处删除这个识别颜色'}</span>
+                </div>
+              )}
             </div>
 
             {/* Fullscreen Bottom Quick Inspector Bar OR Pending Pin Confirmation Bar */}
@@ -1140,7 +1199,9 @@ export function ColorCardPanel({
                     <span>{pendingAdjust.nextHex}</span>
                   </span>
                   <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
-                    松手后点击「确定应用」生效
+                    {isOverTrash
+                      ? '松手即可删除该识别颜色（支持撤回）'
+                      : '松手后点「确定应用」生效，或拖到下方垃圾桶删除'}
                   </span>
                 </div>
               ) : selectedPart ? (

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyPartColorAdjustmentToSnapshot,
+  applyPartColorDeletionToSnapshot,
   countLayersUsingPartColor,
 } from '../color/adjustColorSync.ts';
 import { synthesizeGradientMapFromColors } from '../color/gradient.ts';
@@ -186,5 +187,66 @@ describe('applyPartColorAdjustmentToSnapshot: live layer sync + Undo/Redo atomic
     expect(afterRedo.present.parts[0].colors.map((c) => c.hex)).toContain('#38C8E0');
     expect(afterRedo.present.gradientMaps['L_front'].stops.some((s) => s.hex === '#38C8E0')).toBe(true);
     expect(afterRedo.present.gradientMaps['L_ribbon'].stops[1].hex).toBe('#38C8E0');
+  });
+
+  it('deletes a single color from a multi-color part (re-syncing layers) and deletes the whole part when only 1 color remains, with Undo support', () => {
+    const hairPart: ColorPart = {
+      id: 'part_hair',
+      category: 'hair',
+      subPart: '前发',
+      label: '前发',
+      notes: '',
+      region: { x: 0.1, y: 0.1, width: 0.3, height: 0.3 },
+      anchor: { x: 0.25, y: 0.25 },
+      colors: [
+        { hex: '#552A2D', r: 85, g: 42, b: 45, lightness: 0.33, point: { x: 0.2, y: 0.2 }, weight: 0.5, role: 'shadow' },
+        { hex: '#E88B9C', r: 232, g: 139, b: 156, lightness: 0.72, point: { x: 0.3, y: 0.2 }, weight: 0.5, role: 'highlight' },
+      ],
+      mappedLayerIds: ['L_front'],
+      confidence: 0.9,
+      source: 'vlm',
+    };
+
+    const frontLayer = makeLayer('L_front', '前发');
+    const frontMap = synthesizeGradientMapFromColors(hairPart.colors, {
+      style: 'natural',
+      sourcePartId: 'part_hair',
+      targetLuminance: frontLayer.luminanceStats,
+    });
+
+    const snap0: StudioSnapshot = {
+      ...EMPTY_STUDIO_SNAPSHOT,
+      parts: [hairPart],
+      gradientMaps: { L_front: frontMap },
+    };
+
+    // Delete 1st color (#552A2D) -> 1 color (#E88B9C) remains and L_front re-syncs
+    const del1 = applyPartColorDeletionToSnapshot(
+      snap0,
+      { partId: 'part_hair', colorIndex: 0 },
+      [frontLayer],
+      true,
+    );
+    expect(del1.deletedWholePart).toBe(false);
+    expect(del1.deletedHex).toBe('#552A2D');
+    expect(del1.syncedLayerCount).toBe(1);
+    expect(del1.nextSnapshot.parts[0].colors.map((c) => c.hex)).toEqual(['#E88B9C']);
+    expect(del1.nextSnapshot.gradientMaps['L_front'].stops.some((s) => s.hex === '#552A2D')).toBe(false);
+
+    // Delete last remaining color (#E88B9C) -> removes whole part cleanly
+    const del2 = applyPartColorDeletionToSnapshot(
+      del1.nextSnapshot,
+      { partId: 'part_hair', colorIndex: 0 },
+      [frontLayer],
+      true,
+    );
+    expect(del2.deletedWholePart).toBe(true);
+    expect(del2.nextSnapshot.parts).toHaveLength(0);
+
+    // Undo restores the deleted part cleanly
+    const hist = pushHistorySnapshot(createInitialHistoryState(del1.nextSnapshot), '删除识别部位', del2.nextSnapshot);
+    const { next: undone } = applyUndo(hist);
+    expect(undone.present.parts).toHaveLength(1);
+    expect(undone.present.parts[0].colors[0].hex).toBe('#E88B9C');
   });
 });
