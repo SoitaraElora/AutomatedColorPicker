@@ -1,6 +1,5 @@
 import {
   ArrowLeftRight,
-  Check,
   CornerDownRight,
   Eye,
   EyeOff,
@@ -12,7 +11,6 @@ import {
   RotateCcw,
   ScanEye,
   Trash2,
-  X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
@@ -22,9 +20,9 @@ import {
   synthesizeGradientMapFromColors,
 } from '../../core/color/gradient.ts';
 import { clamp01 } from '../../core/color/oklab.ts';
+import { formatLayerPurposeLabel } from '../../core/psd/layerSemantics.ts';
 import {
   CATEGORY_METADATA,
-  PART_CATEGORIES,
   type ColorPart,
   type GradientInterpolation,
   type GradientMapConfig,
@@ -32,13 +30,11 @@ import {
   type GradientRampDirection,
   type GradientStop,
   type GrayscaleMode,
-  type LayerSemanticRole,
   type LayerSemanticTag,
-  type PartCategory,
   type PsdDocumentModel,
-  type PsdLayerNode,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
+import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
 
 interface LayerGradientPanelProps {
   readonly doc: PsdDocumentModel | null;
@@ -70,27 +66,11 @@ interface LayerGradientPanelProps {
   readonly onRequestPickStopFromCard: (stopId: string) => void;
 }
 
-interface TagEditorDraft {
-  readonly layerId: string;
-  readonly role: LayerSemanticRole;
-  readonly category: PartCategory;
-  readonly subPart: string;
-  readonly slotIndex: string;
-  readonly label: string;
-}
-
 const PRESET_OPTIONS: ReadonlyArray<{ readonly id: GradientPresetStyle; readonly label: string }> = [
   { id: 'natural', label: '自然影调' },
   { id: 'cel', label: '赛璐璐' },
   { id: 'deep', label: '深邃线稿' },
   { id: 'exact', label: '原色保留' },
-];
-
-const ROLE_OPTIONS: ReadonlyArray<{ readonly id: LayerSemanticRole; readonly label: string }> = [
-  { id: 'paint', label: '填色层 (自动配对)' },
-  { id: 'lineart', label: '线稿·保护 (跳过)' },
-  { id: 'effect', label: '特效·保护 (跳过)' },
-  { id: 'background', label: '背景·保护 (跳过)' },
 ];
 
 function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
@@ -105,41 +85,34 @@ function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
       title: '未打标图层（一键套用不会瞎猜）；点击手动打标，或点上方「AI 识图层」自动识别',
     };
   }
+  const purposeText = formatLayerPurposeLabel(tag);
   if (tag.role === 'lineart') {
     return {
-      text: '线稿·保护',
+      text: purposeText,
       className: 'layer-tag-pill role-protected',
-      title: '线稿保护层：一键套用时自动跳过（点击可修改标签）',
+      title: '线稿保护层：一键套用时自动跳过（点击可修改用途）',
     };
   }
   if (tag.role === 'effect') {
-    const shortEffectLabel =
-      tag.subPart === '眼泪/泪光'
-        ? '眼泪·保护'
-        : tag.subPart === '背后投影/阴影'
-          ? '背后投影·保护'
-          : tag.subPart === '阴影叠色'
-            ? '阴影·保护'
-            : '特效·保护';
     return {
-      text: shortEffectLabel,
+      text: purposeText,
       className: 'layer-tag-pill role-protected',
-      title: `${tag.label}保护层：一键套用时自动跳过，避免误染（点击可修改标签）`,
+      title: `${tag.label}保护层：一键套用时自动跳过，避免误染（点击可修改用途）`,
     };
   }
   if (tag.role === 'background') {
     return {
-      text: '背景·保护',
+      text: purposeText,
       className: 'layer-tag-pill role-protected',
-      title: '背景保护层：一键套用时自动跳过（点击可修改标签）',
+      title: '背景保护层：一键套用时自动跳过（点击可修改用途）',
     };
   }
   const srcLabel =
     tag.source === 'vlm' ? 'AI 拼图识别' : tag.source === 'manual' ? '手动标记' : '命名规则';
   return {
-    text: tag.label,
+    text: purposeText,
     className: `layer-tag-pill role-paint ${tag.source === 'vlm' ? 'src-vlm' : ''}`,
-    title: `语义标签：${CATEGORY_METADATA[tag.category].label} / ${tag.subPart}${tag.slotIndex ? ` #${tag.slotIndex}` : ''}（${srcLabel}，点击可编辑）`,
+    title: `语义用途：${CATEGORY_METADATA[tag.category].label} / ${tag.subPart}${tag.slotIndex ? ` #${tag.slotIndex}` : ''}（${srcLabel}，点击可手动修正）`,
   };
 }
 
@@ -169,7 +142,7 @@ export function LayerGradientPanel({
 }: LayerGradientPanelProps) {
   const rampBarRef = useRef<HTMLDivElement>(null);
   const [hexEdit, setHexEdit] = useState<{ readonly stopId: string; readonly value: string } | null>(null);
-  const [tagDraft, setTagDraft] = useState<TagEditorDraft | null>(null);
+  const [editingTagLayerId, setEditingTagLayerId] = useState<string | null>(null);
   const isLightLeft = rampDirection === 'light-left';
 
   const selectedLayer = doc?.layers.find((l) => l.id === selectedLayerId) ?? null;
@@ -193,47 +166,13 @@ export function LayerGradientPanel({
   const hexInputValue =
     activeStop && hexEdit?.stopId === activeStop.id ? hexEdit.value : (activeStop?.hex ?? '');
 
-  const openTagEditor = (layer: PsdLayerNode) => {
-    if (tagDraft?.layerId === layer.id) {
-      setTagDraft(null);
+  const toggleTagEditor = (layerId: string) => {
+    if (editingTagLayerId === layerId) {
+      setEditingTagLayerId(null);
       return;
     }
-    onSelectLayer(layer.id);
-    const existing = layerTags[layer.id];
-    const category: PartCategory = existing?.category ?? 'hair';
-    const subPart = existing?.subPart ?? CATEGORY_METADATA[category].subParts[0];
-    const slotIndex = existing?.slotIndex ? String(existing.slotIndex) : '';
-    const role: LayerSemanticRole = existing?.role ?? 'paint';
-    setTagDraft({
-      layerId: layer.id,
-      role,
-      category,
-      subPart,
-      slotIndex,
-      label: existing?.label ?? subPart,
-    });
-  };
-
-  const handleSaveTagDraft = () => {
-    if (!tagDraft) return;
-    const parsedSlot = tagDraft.slotIndex ? Number.parseInt(tagDraft.slotIndex, 10) : undefined;
-    const validSlot =
-      parsedSlot !== undefined && Number.isFinite(parsedSlot) && parsedSlot >= 1
-        ? parsedSlot
-        : undefined;
-    const cleanLabel =
-      tagDraft.label.trim() ||
-      (validSlot ? `${tagDraft.subPart}-${validSlot}` : tagDraft.subPart);
-    onUpdateLayerTag(tagDraft.layerId, {
-      category: tagDraft.category,
-      subPart: tagDraft.subPart,
-      slotIndex: tagDraft.role === 'paint' ? validSlot : undefined,
-      label: cleanLabel,
-      role: tagDraft.role,
-      source: 'manual',
-      confidence: 1,
-    });
-    setTagDraft(null);
+    onSelectLayer(layerId);
+    setEditingTagLayerId(layerId);
   };
 
   const updateCurrentMap = (
@@ -383,7 +322,7 @@ export function LayerGradientPanel({
             const isSel = layer.id === selectedLayerId;
             const tag = layerTags[layer.id];
             const pill = !layer.isGroup && layer.hasPixels ? getTagPillDisplay(tag) : null;
-            const isEditingTag = tagDraft?.layerId === layer.id;
+            const isEditingTag = editingTagLayerId === layer.id;
 
             return (
               <div key={layer.id}>
@@ -430,7 +369,7 @@ export function LayerGradientPanel({
                       title={pill.title}
                       onClick={(e) => {
                         e.stopPropagation();
-                        openTagEditor(layer);
+                        toggleTagEditor(layer.id);
                       }}
                     >
                       {pill.text}
@@ -452,223 +391,21 @@ export function LayerGradientPanel({
                   )}
                 </div>
 
-                {isEditingTag && tagDraft && (
-                  <div
-                    className="layer-tag-editor"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <div className="layer-tag-editor-grid">
-                      <label className="layer-tag-editor-label">
-                        <span>图层用途</span>
-                        <select
-                          className="layer-bind-select"
-                          value={tagDraft.role}
-                          onChange={(e) => {
-                            const nextRole = e.target.value as LayerSemanticRole;
-                            if (nextRole === 'lineart') {
-                              setTagDraft({
-                                ...tagDraft,
-                                role: nextRole,
-                                category: 'other',
-                                subPart: '线稿',
-                                slotIndex: '',
-                                label: '线稿',
-                              });
-                            } else if (nextRole === 'effect') {
-                              setTagDraft({
-                                ...tagDraft,
-                                role: nextRole,
-                                category: 'other',
-                                subPart: '高光',
-                                slotIndex: '',
-                                label: '发光/高光',
-                              });
-                            } else if (nextRole === 'background') {
-                              setTagDraft({
-                                ...tagDraft,
-                                role: nextRole,
-                                category: 'accessory',
-                                subPart: '背景/特效',
-                                slotIndex: '',
-                                label: '背景底色',
-                              });
-                            } else {
-                              setTagDraft({
-                                ...tagDraft,
-                                role: nextRole,
-                                label: tagDraft.slotIndex
-                                  ? `${tagDraft.subPart}-${tagDraft.slotIndex}`
-                                  : tagDraft.subPart,
-                              });
-                            }
-                          }}
-                        >
-                          {ROLE_OPTIONS.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      {tagDraft.role === 'effect' && (
-                        <label className="layer-tag-editor-label">
-                          <span>特殊保护类型</span>
-                          <select
-                            className="layer-bind-select"
-                            value={tagDraft.subPart}
-                            onChange={(e) => {
-                              const nextSub = e.target.value;
-                              setTagDraft({
-                                ...tagDraft,
-                                category: 'other',
-                                subPart: nextSub,
-                                label: nextSub,
-                              });
-                            }}
-                          >
-                            {['眼泪/泪光', '背后投影/阴影', '阴影叠色', '高光'].map((sp) => (
-                              <option key={sp} value={sp}>
-                                {sp}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
-
-                      {tagDraft.role === 'paint' && (
-                        <label className="layer-tag-editor-label">
-                          <span>所属大类</span>
-                          <select
-                            className="layer-bind-select"
-                            value={tagDraft.category}
-                            onChange={(e) => {
-                              const nextCat = e.target.value as PartCategory;
-                              const firstSub = CATEGORY_METADATA[nextCat].subParts[0];
-                              setTagDraft({
-                                ...tagDraft,
-                                category: nextCat,
-                                subPart: firstSub,
-                                label: tagDraft.slotIndex
-                                  ? `${firstSub}-${tagDraft.slotIndex}`
-                                  : firstSub,
-                              });
-                            }}
-                          >
-                            {PART_CATEGORIES.map((cat) => (
-                              <option key={cat} value={cat}>
-                                {CATEGORY_METADATA[cat].label}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
-                    </div>
-
-                    {tagDraft.role === 'paint' && (
-                      <div className="layer-tag-editor-grid">
-                        <label className="layer-tag-editor-label">
-                          <span>细分部位</span>
-                          <select
-                            className="layer-bind-select"
-                            value={tagDraft.subPart}
-                            onChange={(e) => {
-                              const nextSub = e.target.value;
-                              setTagDraft({
-                                ...tagDraft,
-                                subPart: nextSub,
-                                label: tagDraft.slotIndex
-                                  ? `${nextSub}-${tagDraft.slotIndex}`
-                                  : nextSub,
-                              });
-                            }}
-                          >
-                            {!CATEGORY_METADATA[tagDraft.category].subParts.includes(
-                              tagDraft.subPart,
-                            ) && <option value={tagDraft.subPart}>{tagDraft.subPart}</option>}
-                            {CATEGORY_METADATA[tagDraft.category].subParts.map((sp) => (
-                              <option key={sp} value={sp}>
-                                {sp}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-
-                        <label className="layer-tag-editor-label">
-                          <span>序号槽位（多件配饰/服饰）</span>
-                          <select
-                            className="layer-bind-select"
-                            value={tagDraft.slotIndex}
-                            onChange={(e) => {
-                              const nextSlot = e.target.value;
-                              setTagDraft({
-                                ...tagDraft,
-                                slotIndex: nextSlot,
-                                label: nextSlot
-                                  ? `${tagDraft.subPart}-${nextSlot}`
-                                  : tagDraft.subPart,
-                              });
-                            }}
-                          >
-                            <option value="">无编号</option>
-                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                              <option key={n} value={String(n)}>
-                                #{n}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
-                    )}
-
-                    <label className="layer-tag-editor-label">
-                      <span>显示标签</span>
-                      <input
-                        type="text"
-                        className="part-note-input"
-                        value={tagDraft.label}
-                        onChange={(e) =>
-                          setTagDraft({ ...tagDraft, label: e.target.value })
-                        }
-                      />
-                    </label>
-
-                    <div className="layer-tag-editor-actions">
-                      {tag ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => {
-                            onUpdateLayerTag(layer.id, null);
-                            setTagDraft(null);
-                          }}
-                        >
-                          清除标签
-                        </button>
-                      ) : (
-                        <span className="pane-meta">保存后自动记忆模板</span>
-                      )}
-                      <div style={{ display: 'flex', gap: 5 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => setTagDraft(null)}
-                        >
-                          <X size={12} />
-                          <span>取消</span>
-                        </button>
-                        <button
-                          id="btn-save-layer-tag"
-                          type="button"
-                          className="btn btn-sm btn-accent"
-                          onClick={handleSaveTagDraft}
-                        >
-                          <Check size={12} />
-                          <span>保存标签</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                {isEditingTag && (
+                  <LayerPurposeEditor
+                    key={layer.id}
+                    layer={layer}
+                    existingTag={tag}
+                    onSave={(nextTag) => {
+                      onUpdateLayerTag(layer.id, nextTag);
+                      setEditingTagLayerId(null);
+                    }}
+                    onClear={() => {
+                      onUpdateLayerTag(layer.id, null);
+                      setEditingTagLayerId(null);
+                    }}
+                    onCancel={() => setEditingTagLayerId(null)}
+                  />
                 )}
               </div>
             );

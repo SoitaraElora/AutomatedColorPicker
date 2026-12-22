@@ -8,6 +8,7 @@ import {
   Pipette,
   Plus,
   RotateCcw,
+  SlidersHorizontal,
   Tag,
   Trash2,
   Upload,
@@ -30,8 +31,10 @@ import {
 } from '../../core/color/adjustColorSync.ts';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
+import { formatLayerNameWithPurpose } from '../../core/psd/layerSemantics.ts';
 import {
   CATEGORY_METADATA,
+  PART_CATEGORIES,
   type ColorCardImage,
   type ColorPart,
   type GradientMapConfig,
@@ -39,8 +42,11 @@ import {
   type LayerSemanticTag,
   type MissingColorCluster,
   type NormalizedPoint,
+  type PartCategory,
   type PsdLayerNode,
 } from '../../core/types.ts';
+import type { EditOptions } from '../../state/useStudioHistory.ts';
+import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
 
 export type EyedropperIntent =
   | { readonly mode: 'idle' }
@@ -63,6 +69,13 @@ interface ColorCardPanelProps {
   readonly onToggleCollapsed: () => void;
   readonly onSetEyedropperIntent: (intent: EyedropperIntent) => void;
   readonly onSelectPart: (partId: string) => void;
+  readonly onUpdatePart: (
+    partId: string,
+    patch: Partial<ColorPart>,
+    label: string,
+    options?: EditOptions,
+  ) => void;
+  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
   readonly onCommitPinColorAdjustment: (adjustment: PinColorAdjustmentInput) => void;
   readonly onDeletePinColor: (deletion: PinColorDeletionInput) => void;
   readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
@@ -119,11 +132,8 @@ function resolveMappedLayerText(
   if (part.mappedLayerIds.length === 0) return null;
   const names = part.mappedLayerIds.map((id) => {
     const layer = psdLayers.find((l) => l.id === id);
-    const tag = layerTags[id];
-    if (tag && layer && tag.label !== layer.name) {
-      return tag.label;
-    }
-    return layer?.name ?? tag?.label ?? id;
+    if (!layer) return id;
+    return formatLayerNameWithPurpose(layer, layerTags[id]);
   });
   const joined = names.join('、');
   return joined || null;
@@ -248,6 +258,8 @@ export function ColorCardPanel({
   onToggleCollapsed,
   onSetEyedropperIntent,
   onSelectPart,
+  onUpdatePart,
+  onUpdateLayerTag,
   onCommitPinColorAdjustment,
   onDeletePinColor,
   onPromoteMissingToPart,
@@ -261,6 +273,7 @@ export function ColorCardPanel({
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
   const [pendingAdjust, setPendingAdjust] = useState<PendingPinAdjustment | null>(null);
   const [isOverTrash, setIsOverTrash] = useState(false);
+  const [editingFsLayerId, setEditingFsLayerId] = useState<string | null>(null);
 
   // Fullscreen zoom/pan viewport state
   const [fsZoom, setFsZoom] = useState(1);
@@ -293,6 +306,11 @@ export function ColorCardPanel({
   const isPicking = eyedropperIntent.mode !== 'idle';
   const markers = buildColorMarkers(parts, psdLayers, layerTags);
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
+  const paintablePsdLayers = psdLayers.filter((l) => !l.isGroup && l.hasPixels);
+  const boundLayerId = selectedPart?.mappedLayerIds[0] ?? null;
+  const boundLayer = boundLayerId ? psdLayers.find((l) => l.id === boundLayerId) ?? null : null;
+  const editingFsLayer =
+    editingFsLayerId && boundLayer && editingFsLayerId === boundLayer.id ? boundLayer : null;
 
   const affectedLayerCount = pendingAdjust
     ? countLayersUsingPartColor(gradientMaps, pendingAdjust.partId, pendingAdjust.originalHex)
@@ -325,13 +343,18 @@ export function ColorCardPanel({
   const openFullscreen = () => {
     if (!card) return;
     cancelPendingAdjust();
+    setEditingFsLayerId(null);
     setFsZoom(1);
     setFsPan({ x: 0, y: 0 });
+    if (!selectedPartId && parts.length > 0) {
+      onSelectPart(parts[0].id);
+    }
     setFullscreenOpen(true);
   };
 
   const closeFullscreen = () => {
     cancelPendingAdjust();
+    setEditingFsLayerId(null);
     setIsDraggingPan(false);
     pointersRef.current.clear();
     panStartRef.current = null;
@@ -377,7 +400,7 @@ export function ColorCardPanel({
     ctx.putImageData(out, 0, 0);
   }, [loupe, card, fullscreenOpen]);
 
-  // Escape key closes pending adjust / eyedropper first, then fullscreen lightbox
+  // Escape key closes pending adjust / purpose editor / eyedropper first, then fullscreen lightbox
   useEffect(() => {
     if (!fullscreenOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -387,6 +410,8 @@ export function ColorCardPanel({
           activeGestureCleanupRef.current = null;
           setLoupe(null);
           setPendingAdjust(null);
+        } else if (editingFsLayerId) {
+          setEditingFsLayerId(null);
         } else if (isPicking) {
           onSetEyedropperIntent({ mode: 'idle' });
         } else {
@@ -397,7 +422,7 @@ export function ColorCardPanel({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fullscreenOpen, isPicking, pendingAdjust, onSetEyedropperIntent]);
+  }, [fullscreenOpen, isPicking, pendingAdjust, editingFsLayerId, onSetEyedropperIntent]);
 
   // Non-passive mouse wheel zoom on fullscreen viewport
   useEffect(() => {
@@ -1206,6 +1231,24 @@ export function ColorCardPanel({
                 </div>
               ) : selectedPart ? (
                 <>
+                  {editingFsLayer && (
+                    <LayerPurposeEditor
+                      key={editingFsLayer.id}
+                      layer={editingFsLayer}
+                      existingTag={layerTags[editingFsLayer.id]}
+                      className="card-fs-purpose-popover"
+                      onSave={(nextTag) => {
+                        onUpdateLayerTag(editingFsLayer.id, nextTag);
+                        setEditingFsLayerId(null);
+                      }}
+                      onClear={() => {
+                        onUpdateLayerTag(editingFsLayer.id, null);
+                        setEditingFsLayerId(null);
+                      }}
+                      onCancel={() => setEditingFsLayerId(null)}
+                    />
+                  )}
+
                   <div className="card-fs-inspector-main">
                     <span
                       className="part-index"
@@ -1221,18 +1264,109 @@ export function ColorCardPanel({
                     >
                       {parts.findIndex((p) => p.id === selectedPart.id) + 1}
                     </span>
-                    <strong style={{ fontSize: 13 }}>{selectedPart.label}</strong>
-                    <span className="layer-badge">
-                      {CATEGORY_METADATA[selectedPart.category].label} · {selectedPart.subPart}
-                    </span>
-                    {(() => {
-                      const target = resolveMappedLayerText(selectedPart, psdLayers, layerTags);
-                      return target ? (
-                        <span className="layer-tag-pill role-paint">已配对 PSD：{target}</span>
-                      ) : (
-                        <span className="layer-badge">未绑定 PSD 图层</span>
-                      );
-                    })()}
+
+                    <input
+                      id="input-fs-part-label"
+                      type="text"
+                      className="card-fs-edit-input"
+                      value={selectedPart.label}
+                      aria-label="颜色/部位名称"
+                      placeholder="输入颜色/部位名…"
+                      title="修改颜色/部位名称（支持撤回）"
+                      onChange={(e) =>
+                        onUpdatePart(selectedPart.id, { label: e.target.value }, '修改部位名称', {
+                          coalesceKey: `part-label:${selectedPart.id}`,
+                          coalesceMs: 900,
+                        })
+                      }
+                    />
+
+                    <select
+                      id="select-fs-part-category"
+                      className="card-fs-edit-select"
+                      aria-label="部位功能大类"
+                      title="修改功能大类（头发/身体/服饰/装饰/其他）"
+                      value={selectedPart.category}
+                      onChange={(e) => {
+                        const nextCat = e.target.value as PartCategory;
+                        const nextSub = CATEGORY_METADATA[nextCat].subParts[0];
+                        onUpdatePart(
+                          selectedPart.id,
+                          { category: nextCat, subPart: nextSub },
+                          '修改部位功能分类',
+                        );
+                      }}
+                    >
+                      {PART_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {CATEGORY_METADATA[cat].label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      id="select-fs-part-subpart"
+                      className="card-fs-edit-select"
+                      aria-label="细分功能部位"
+                      title="修改细分部位"
+                      value={selectedPart.subPart}
+                      onChange={(e) =>
+                        onUpdatePart(selectedPart.id, { subPart: e.target.value }, '修改细分部位')
+                      }
+                    >
+                      {!CATEGORY_METADATA[selectedPart.category].subParts.includes(
+                        selectedPart.subPart,
+                      ) && <option value={selectedPart.subPart}>{selectedPart.subPart}</option>}
+                      {CATEGORY_METADATA[selectedPart.category].subParts.map((sp) => (
+                        <option key={sp} value={sp}>
+                          {sp}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      id="select-fs-part-layer"
+                      className="card-fs-edit-select"
+                      aria-label="绑定 PSD 图层"
+                      title="选择或更换绑定的 PSD 图层（同时显示图层名与识别用途）"
+                      value={selectedPart.mappedLayerIds[0] ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditingFsLayerId(null);
+                        onUpdatePart(
+                          selectedPart.id,
+                          { mappedLayerIds: val ? [val] : [] },
+                          '更改 PSD 图层绑定',
+                        );
+                      }}
+                    >
+                      <option value="">
+                        {paintablePsdLayers.length === 0 ? '未导入 PSD 图层' : '未绑定 PSD 图层…'}
+                      </option>
+                      {paintablePsdLayers.map((layer) => (
+                        <option key={layer.id} value={layer.id}>
+                          {formatLayerNameWithPurpose(layer, layerTags[layer.id], { usePath: true })}
+                        </option>
+                      ))}
+                    </select>
+
+                    {boundLayer && (
+                      <button
+                        id="btn-fs-edit-layer-purpose"
+                        type="button"
+                        className={`btn btn-sm ${editingFsLayer?.id === boundLayer.id ? 'btn-accent' : 'btn-surface'}`}
+                        onClick={() =>
+                          setEditingFsLayerId((cur) =>
+                            cur === boundLayer.id ? null : boundLayer.id,
+                          )
+                        }
+                        title={`手动修改 PSD 图层「${boundLayer.name}」的识别用途（如果识别有误）`}
+                      >
+                        <SlidersHorizontal size={12} />
+                        <span>改图层用途</span>
+                      </button>
+                    )}
+
                     <div className="swatch-row">
                       {selectedPart.colors.map((c, idx) => (
                         <span key={`${c.hex}_${idx}`} className="swatch-chip">
@@ -1241,15 +1375,13 @@ export function ColorCardPanel({
                         </span>
                       ))}
                     </div>
-                    <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                      长按任意标点拖动可微调取色
-                    </span>
                   </div>
                   <button
                     type="button"
                     className="btn btn-sm btn-accent"
                     onClick={() => {
                       cancelPendingAdjust();
+                      setEditingFsLayerId(null);
                       onSetEyedropperIntent({
                         mode: 'add-to-part',
                         partId: selectedPart.id,

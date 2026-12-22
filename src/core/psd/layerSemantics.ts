@@ -1,10 +1,59 @@
-import type {
-  ColorPart,
-  LayerSemanticRole,
-  LayerSemanticTag,
-  PartCategory,
-  PsdLayerNode,
+import {
+  CATEGORY_METADATA,
+  type ColorPart,
+  type LayerSemanticRole,
+  type LayerSemanticTag,
+  type PartCategory,
+  type PsdLayerNode,
 } from '../types.ts';
+
+const SHORT_CATEGORY_LABELS: Record<PartCategory, string> = {
+  hair: '头发',
+  body: '身体',
+  clothing: '服饰',
+  accessory: '装饰',
+  other: '杂项',
+};
+
+/**
+ * Formats a concise, human-readable semantic purpose string for a PSD layer tag
+ * (e.g. "头发·前发", "服饰主体", "眼泪·保护", "背后投影·保护", "线稿·保护").
+ */
+export function formatLayerPurposeLabel(tag: LayerSemanticTag | undefined): string {
+  if (!tag) return '未识别用途';
+  if (tag.role === 'lineart') return '线稿·保护';
+  if (tag.role === 'background') return '背景·保护';
+  if (tag.role === 'effect') {
+    if (tag.subPart === '眼泪/泪光') return '眼泪·保护';
+    if (tag.subPart === '背后投影/阴影') return '背后投影·保护';
+    if (tag.subPart === '阴影叠色') return '阴影·保护';
+    return '特效·保护';
+  }
+  const catShort = SHORT_CATEGORY_LABELS[tag.category] ?? CATEGORY_METADATA[tag.category].label;
+  const cleanLabel = tag.label.trim() || tag.subPart;
+  if (
+    cleanLabel.startsWith(catShort) ||
+    (tag.category === 'clothing' && cleanLabel.startsWith('衣服')) ||
+    (tag.category === 'accessory' && cleanLabel.startsWith('配饰'))
+  ) {
+    return cleanLabel;
+  }
+  return `${catShort}·${cleanLabel}`;
+}
+
+/**
+ * Displays BOTH the PSD layer's raw name (or path) AND its recognized semantic purpose
+ * consistently across Fullscreen callouts, Palette bindings, and dropdown selectors.
+ */
+export function formatLayerNameWithPurpose(
+  layer: Pick<PsdLayerNode, 'name' | 'path'>,
+  tag: LayerSemanticTag | undefined,
+  options?: { readonly usePath?: boolean },
+): string {
+  const baseName = options?.usePath ? layer.path : layer.name;
+  const purpose = formatLayerPurposeLabel(tag);
+  return `${baseName} [${purpose}]`;
+}
 
 /**
  * Normalizes all hyphen/dash/separator variants so artists can freely write:

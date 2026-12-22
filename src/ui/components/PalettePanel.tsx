@@ -7,12 +7,14 @@ import {
   Pipette,
   Plus,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
 } from 'lucide-react';
 import { useState } from 'react';
 import { getContrastInk } from '../../core/color/oklab.ts';
+import { formatLayerNameWithPurpose } from '../../core/psd/layerSemantics.ts';
 import {
   CATEGORY_METADATA,
   PART_CATEGORIES,
@@ -25,6 +27,7 @@ import {
   type PsdLayerNode,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
+import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
 
 interface PalettePanelProps {
   readonly parts: readonly ColorPart[];
@@ -45,6 +48,7 @@ interface PalettePanelProps {
     label: string,
     options?: EditOptions,
   ) => void;
+  readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
   readonly onDeletePart: (partId: string) => void;
   readonly onRemoveColorFromPart: (partId: string, hexIndex: number) => void;
   readonly onStartAddColorEyedropper: (partId: string, label: string) => void;
@@ -54,27 +58,6 @@ interface PalettePanelProps {
   readonly onLocateMissing: (missingId: string) => void;
   readonly onPromoteMissingToPart: (cluster: MissingColorCluster) => void;
   readonly onRescueWasteRegion: (region: IgnoredRegion) => void;
-}
-
-function formatLayerOptionLabel(
-  layer: PsdLayerNode,
-  tag: LayerSemanticTag | undefined,
-): string {
-  if (!tag) return `${layer.path} [未打标]`;
-  if (tag.role === 'lineart') return `${layer.path} [线稿·保护]`;
-  if (tag.role === 'effect') {
-    const label =
-      tag.subPart === '眼泪/泪光'
-        ? '眼泪·保护'
-        : tag.subPart === '背后投影/阴影'
-          ? '背后投影·保护'
-          : tag.subPart === '阴影叠色'
-            ? '阴影·保护'
-            : '特效·保护';
-    return `${layer.path} [${label}]`;
-  }
-  if (tag.role === 'background') return `${layer.path} [背景·保护]`;
-  return `${layer.path} [${tag.label}]`;
 }
 
 export function PalettePanel({
@@ -91,6 +74,7 @@ export function PalettePanel({
   onChangeGlobalNotes,
   onSelectPart,
   onUpdatePart,
+  onUpdateLayerTag,
   onDeletePart,
   onRemoveColorFromPart,
   onStartAddColorEyedropper,
@@ -103,6 +87,7 @@ export function PalettePanel({
 }: PalettePanelProps) {
   const [activeCategory, setActiveCategory] = useState<'all' | PartCategory>('all');
   const [wasteOpen, setWasteOpen] = useState(false);
+  const [editingPurposeKey, setEditingPurposeKey] = useState<string | null>(null);
 
   const paintableLayers = psdLayers.filter((l) => !l.isGroup && l.hasPixels);
   const mappedPartsCount = parts.filter((p) => p.mappedLayerIds.length > 0).length;
@@ -411,7 +396,7 @@ export function PalettePanel({
                           </option>
                           {paintableLayers.map((layer) => (
                             <option key={layer.id} value={layer.id}>
-                              {formatLayerOptionLabel(layer, layerTags[layer.id])}
+                              {formatLayerNameWithPurpose(layer, layerTags[layer.id], { usePath: true })}
                             </option>
                           ))}
                         </select>
@@ -428,32 +413,63 @@ export function PalettePanel({
                         </button>
                       </div>
 
-                      {part.mappedLayerIds.length > 0 && (
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            fontSize: 11,
-                            color: 'var(--ok)',
-                          }}
-                        >
-                          <Check size={11} />
-                          <span>
-                            已配对：
-                            {part.mappedLayerIds
-                              .map((id) => {
-                                const foundLayer = psdLayers.find((l) => l.id === id);
-                                const tag = layerTags[id];
-                                const baseName = foundLayer?.name ?? id;
-                                return tag && tag.label !== baseName
-                                  ? `${baseName} (${tag.label})`
-                                  : baseName;
-                              })
-                              .join('、')}
-                          </span>
-                        </div>
-                      )}
+                      {part.mappedLayerIds.length > 0 && (() => {
+                        const primaryLayerId = part.mappedLayerIds[0];
+                        const primaryLayer = psdLayers.find((l) => l.id === primaryLayerId) ?? null;
+                        const editKey = `${part.id}:${primaryLayerId}`;
+                        const isEditingThis = editingPurposeKey === editKey;
+
+                        return (
+                          <div onClick={(e) => e.stopPropagation()}>
+                            <div className="palette-paired-row">
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                                <Check size={11} style={{ flexShrink: 0 }} />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  已配对：
+                                  {part.mappedLayerIds
+                                    .map((id) => {
+                                      const foundLayer = psdLayers.find((l) => l.id === id);
+                                      return foundLayer
+                                        ? formatLayerNameWithPurpose(foundLayer, layerTags[id])
+                                        : id;
+                                    })
+                                    .join('、')}
+                                </span>
+                              </span>
+                              {primaryLayer && (
+                                <button
+                                  type="button"
+                                  className={`palette-purpose-btn ${isEditingThis ? 'active' : ''}`}
+                                  onClick={() =>
+                                    setEditingPurposeKey(isEditingThis ? null : editKey)
+                                  }
+                                  title="手动修正该 PSD 图层的识别用途（如前发/后发/配饰/线稿保护/眼泪保护）"
+                                >
+                                  <SlidersHorizontal size={10} />
+                                  <span>改用途</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {isEditingThis && primaryLayer && (
+                              <LayerPurposeEditor
+                                key={primaryLayer.id}
+                                layer={primaryLayer}
+                                existingTag={layerTags[primaryLayer.id]}
+                                onSave={(nextTag) => {
+                                  onUpdateLayerTag(primaryLayer.id, nextTag);
+                                  setEditingPurposeKey(null);
+                                }}
+                                onClear={() => {
+                                  onUpdateLayerTag(primaryLayer.id, null);
+                                  setEditingPurposeKey(null);
+                                }}
+                                onCancel={() => setEditingPurposeKey(null)}
+                              />
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}

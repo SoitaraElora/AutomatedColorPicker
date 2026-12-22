@@ -633,6 +633,7 @@ button {
 }
 
 .card-fs-footer {
+  position: relative;
   min-height: 54px;
   padding: 8px 16px;
   background: rgba(20, 20, 24, 0.96);
@@ -640,7 +641,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   flex-shrink: 0;
 }
@@ -648,9 +649,83 @@ button {
 .card-fs-inspector-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
+  flex: 1;
+}
+
+.card-fs-edit-input {
+  width: 136px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-medium);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.card-fs-edit-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.card-fs-edit-select {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  max-width: 300px;
+}
+
+.card-fs-edit-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.card-fs-purpose-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 16px;
+  width: min(370px, calc(100vw - 32px));
+  z-index: 32;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78);
+}
+
+.palette-paired-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ok);
+}
+
+.palette-purpose-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  flex-shrink: 0;
+  transition: border-color 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.palette-purpose-btn:hover,
+.palette-purpose-btn.active {
+  border-color: var(--accent);
+  color: var(--ink-primary);
+  background: var(--accent-soft);
 }
 
 .card-waste-box {

@@ -19,6 +19,7 @@ import {
 import { runColorCardAnalysisPipeline } from './core/pipeline/analyzePipeline.ts';
 import {
   extractInitialLayerSemantics,
+  formatLayerNameWithPurpose,
   matchPartsToSemanticLayers,
 } from './core/psd/layerSemantics.ts';
 import {
@@ -853,6 +854,9 @@ export function App() {
       }
 
       if (eyedropperIntent.mode === 'create-part') {
+        const selectedTag = selectedLayerId ? layerTags[selectedLayerId] : undefined;
+        const canPrebindSelected =
+          Boolean(selectedLayerId) && (!selectedTag || selectedTag.role === 'paint');
         const newPart: ColorPart = {
           id: `manual_${Date.now().toString(36)}`,
           category: 'other',
@@ -878,7 +882,7 @@ export function App() {
               role: 'base',
             },
           ],
-          mappedLayerIds: selectedLayerId ? [selectedLayerId] : [],
+          mappedLayerIds: canPrebindSelected && selectedLayerId ? [selectedLayerId] : [],
           confidence: 1,
           source: 'manual',
         };
@@ -891,7 +895,7 @@ export function App() {
         setEyedropperIntent({ mode: 'idle' });
       }
     },
-    [eyedropperIntent, selectedLayerId, gradientMaps, parts.length, history, pushToast],
+    [eyedropperIntent, selectedLayerId, layerTags, gradientMaps, parts.length, history, pushToast],
   );
 
   // === Export Handlers (Full-Res PSD, Full-Res PNG, Procreate .swatches) ===
@@ -1076,6 +1080,8 @@ export function App() {
                 setSelectedLayerId(found.mappedLayerIds[0]);
               }
             }}
+            onUpdatePart={handleUpdatePart}
+            onUpdateLayerTag={handleUpdateLayerTag}
             onCommitPinColorAdjustment={handleCommitPinColorAdjustment}
             onDeletePinColor={handleDeletePinColor}
             onPromoteMissingToPart={handlePromoteMissingToPart}
@@ -1109,6 +1115,7 @@ export function App() {
               }
             }}
             onUpdatePart={handleUpdatePart}
+            onUpdateLayerTag={handleUpdateLayerTag}
             onDeletePart={handleDeletePart}
             onRemoveColorFromPart={handleRemoveColorFromPart}
             onStartAddColorEyedropper={(partId, label) => {
@@ -1142,7 +1149,7 @@ export function App() {
             const tag = layerTags[layerId];
             if (layer) {
               pushToast(
-                tag ? `已选中图层：${layer.path} [${tag.label}]` : `已选中图层：${layer.path}`,
+                `已选中图层：${formatLayerNameWithPurpose(layer, tag, { usePath: true })}`,
               );
             }
           }}

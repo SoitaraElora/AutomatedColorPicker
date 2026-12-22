@@ -4,12 +4,14 @@ import { synthesizeGradientMapFromColors } from '../color/gradient.ts';
 import { detectBackgroundProfile, sampleColorsFromRegion } from '../color/sampler.ts';
 import {
   extractInitialLayerSemantics,
+  formatLayerNameWithPurpose,
+  formatLayerPurposeLabel,
   isGenericLayerName,
   matchPartsToSemanticLayers,
   parseLayerSemanticsFromName,
   tokenizeLayerName,
 } from '../psd/layerSemantics.ts';
-import type { ColorPart, PsdLayerNode, SampledColor } from '../types.ts';
+import type { ColorPart, LayerSemanticTag, PsdLayerNode, SampledColor } from '../types.ts';
 import { computePsdFingerprint } from '../../state/templateCache.ts';
 
 function makeLayer(
@@ -410,4 +412,80 @@ describe('bordered swatch-chart sampling & anti-omission filtering', () => {
     expect(missing.some((m) => m.r < 160 && m.b > 220)).toBe(true);
   });
 });
+
+describe('formatLayerPurposeLabel & formatLayerNameWithPurpose: unified name + purpose display', () => {
+  it('displays both raw layer name (or path) and concise semantic purpose for paint, protected, and untagged layers', () => {
+    const hairFrontTag: LayerSemanticTag = {
+      category: 'hair',
+      subPart: '前发',
+      label: '前发',
+      role: 'paint',
+      source: 'vlm',
+      confidence: 0.96,
+    };
+    const clothTag: LayerSemanticTag = {
+      category: 'clothing',
+      subPart: '上衣/主体',
+      label: '服饰主体',
+      role: 'paint',
+      source: 'naming',
+      confidence: 0.95,
+    };
+    const accTag: LayerSemanticTag = {
+      category: 'accessory',
+      subPart: '配饰/装饰',
+      slotIndex: 2,
+      label: '配饰/装饰-2',
+      role: 'paint',
+      source: 'manual',
+      confidence: 1,
+    };
+    const lineartTag: LayerSemanticTag = {
+      category: 'other',
+      subPart: '线稿',
+      label: '线稿',
+      role: 'lineart',
+      source: 'naming',
+      confidence: 0.98,
+    };
+    const tearTag: LayerSemanticTag = {
+      category: 'other',
+      subPart: '眼泪/泪光',
+      label: '眼泪/泪光',
+      role: 'effect',
+      source: 'vlm',
+      confidence: 0.94,
+    };
+    const castShadowTag: LayerSemanticTag = {
+      category: 'other',
+      subPart: '背后投影/阴影',
+      label: '背后投影/阴影',
+      role: 'effect',
+      source: 'vlm',
+      confidence: 0.92,
+    };
+
+    expect(formatLayerPurposeLabel(hairFrontTag)).toBe('头发·前发');
+    expect(formatLayerPurposeLabel(clothTag)).toBe('服饰主体');
+    expect(formatLayerPurposeLabel(accTag)).toBe('配饰/装饰-2');
+    expect(formatLayerPurposeLabel(lineartTag)).toBe('线稿·保护');
+    expect(formatLayerPurposeLabel(tearTag)).toBe('眼泪·保护');
+    expect(formatLayerPurposeLabel(castShadowTag)).toBe('背后投影·保护');
+    expect(formatLayerPurposeLabel(undefined)).toBe('未识别用途');
+
+    const genericLayer = makeLayer('L_gen', '照片 3 副本 5', { path: '头发组 / 照片 3 副本 5' });
+    expect(formatLayerNameWithPurpose(genericLayer, hairFrontTag)).toBe('照片 3 副本 5 [头发·前发]');
+    expect(formatLayerNameWithPurpose(genericLayer, hairFrontTag, { usePath: true })).toBe(
+      '头发组 / 照片 3 副本 5 [头发·前发]',
+    );
+    expect(formatLayerNameWithPurpose(genericLayer, undefined)).toBe('照片 3 副本 5 [未识别用途]');
+
+    const namedLayer = makeLayer('L_front', '前发');
+    expect(formatLayerNameWithPurpose(namedLayer, hairFrontTag)).toBe('前发 [头发·前发]');
+    expect(formatLayerNameWithPurpose(makeLayer('L_tear', '眼泪'), tearTag)).toBe(
+      '眼泪 [眼泪·保护]',
+    );
+  });
+});
+
 
