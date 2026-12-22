@@ -4,6 +4,7 @@ import {
   FolderInput,
   Loader2,
   Redo2,
+  RefreshCw,
   Settings2,
   Sparkles,
   Undo2,
@@ -25,6 +26,12 @@ interface TopBarProps {
   readonly canRedo: boolean;
   readonly undoLabel: string | null;
   readonly redoLabel: string | null;
+  readonly appVersion: string;
+  readonly latestVersion: string | null;
+  readonly updateAvailable: boolean;
+  readonly isCheckingUpdate: boolean;
+  readonly onCheckUpdate: () => void;
+  readonly onApplyUpdate: () => void;
   readonly onUndo: () => void;
   readonly onRedo: () => void;
   readonly onImportPsd: (file: File) => void;
@@ -47,6 +54,12 @@ export function TopBar({
   canRedo,
   undoLabel,
   redoLabel,
+  appVersion,
+  latestVersion,
+  updateAvailable,
+  isCheckingUpdate,
+  onCheckUpdate,
+  onApplyUpdate,
   onUndo,
   onRedo,
   onImportPsd,
@@ -87,7 +100,27 @@ export function TopBar({
             </svg>
           </div>
           <div>
-            <h1 className="brand-title">ChromaMap</h1>
+            <div className="brand-title-row">
+              <h1 className="brand-title">ChromaMap</h1>
+              <button
+                id="btn-app-version"
+                type="button"
+                className={`version-pill ${updateAvailable ? 'has-update' : ''}`}
+                disabled={isCheckingUpdate}
+                onClick={updateAvailable ? onApplyUpdate : onCheckUpdate}
+                title={
+                  updateAvailable
+                    ? `发现新部署版本 (${latestVersion ?? '最新'})，点击立即刷新切换`
+                    : `当前版本 ${appVersion}（点击检查是否有新部署）`
+                }
+              >
+                {isCheckingUpdate
+                  ? '检查中…'
+                  : updateAvailable
+                    ? `新版 ${latestVersion ?? ''}`.trim()
+                    : appVersion}
+              </button>
+            </div>
             <span className="brand-sub">客制化色卡 · 渐变映射工坊</span>
           </div>
         </div>
@@ -219,6 +252,19 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        {updateAvailable && (
+          <button
+            id="btn-app-update"
+            type="button"
+            className="btn btn-sm btn-accent"
+            onClick={onApplyUpdate}
+            title={`发现新部署版本 (${latestVersion ?? '最新'})，点击立即刷新切换`}
+          >
+            <RefreshCw size={13} />
+            <span>更新新版</span>
+          </button>
+        )}
+
         <button
           id="btn-ai-settings"
           type="button"

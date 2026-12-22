@@ -58,6 +58,7 @@ import {
   loadCachedTemplateSemantics,
   saveCachedTemplateSemantics,
 } from './state/templateCache.ts';
+import { usePwaUpdater } from './pwa/usePwaUpdater.ts';
 import {
   useStudioHistory,
   type EditOptions,
@@ -135,6 +136,18 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, durationMs);
   }, []);
+
+  const pwaUpdater = usePwaUpdater(Boolean(psdDoc || colorCard));
+  const handleManualCheckUpdate = useCallback(async () => {
+    const result = await pwaUpdater.checkForUpdate(true);
+    if (result === 'update-available') {
+      pushToast('检测到新部署版本！点击右上角「更新新版」即可立刻切换', 4500);
+    } else if (result === 'up-to-date') {
+      pushToast(`当前已是最新版本 (${pwaUpdater.currentVersion})`, 2600);
+    } else {
+      pushToast('当前处于离线模式或无法连接更新清单', 3200);
+    }
+  }, [pwaUpdater, pushToast]);
 
   // Undo / Redo handlers with concise toast feedback
   const handleUndo = useCallback(() => {
@@ -1046,6 +1059,12 @@ export function App() {
         canRedo={history.canRedo}
         undoLabel={history.undoLabel}
         redoLabel={history.redoLabel}
+        appVersion={pwaUpdater.currentVersion}
+        latestVersion={pwaUpdater.latestVersion}
+        updateAvailable={pwaUpdater.updateAvailable}
+        isCheckingUpdate={pwaUpdater.isChecking}
+        onCheckUpdate={handleManualCheckUpdate}
+        onApplyUpdate={pwaUpdater.applyUpdate}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onImportPsd={handleImportPsdFile}
