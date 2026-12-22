@@ -1,6 +1,7 @@
+import type { BlendMode } from 'ag-psd';
 import { Effect } from 'effect';
 import { Image as ImageIcon, Layers, Palette } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyPartColorAdjustmentToSnapshot,
   applyPartColorDeletionToSnapshot,
@@ -16,12 +17,26 @@ import {
   stripFileExt,
   triggerBlobDownload,
 } from './core/fileHelpers.ts';
+import {
+  createCustomLayerId,
+  DEFAULT_PAINT_SETTINGS,
+  type CustomLayerSpec,
+  type PaintOperation,
+  type PaintToolSettings,
+} from './core/paint/paintTypes.ts';
 import { runColorCardAnalysisPipeline } from './core/pipeline/analyzePipeline.ts';
+import { getProcreateBlendModeLabel } from './core/psd/blendModes.ts';
 import {
   extractInitialLayerSemantics,
   formatLayerNameWithPurpose,
   matchPartsToSemanticLayers,
 } from './core/psd/layerSemantics.ts';
+import {
+  getEffectiveLeafOrderTopToBottom,
+  insertLayerIdAbove,
+  moveLayerIdInOrder,
+  resolveEffectiveLayerStack,
+} from './core/psd/layerStack.ts';
 import {
   exportBakedPsdEffect,
   exportFullResPngEffect,
@@ -60,6 +75,7 @@ import {
 } from './state/templateCache.ts';
 import { usePwaUpdater } from './pwa/usePwaUpdater.ts';
 import {
+  EMPTY_STUDIO_SNAPSHOT,
   useStudioHistory,
   type EditOptions,
   type StudioSnapshot,
@@ -82,6 +98,42 @@ interface ToastMessage {
 
 type MobileTab = 'card' | 'canvas' | 'layers';
 
+/**
+ * When transitioning from grouped PSD tree into a flat custom/reordered stack,
+ * freezes ancestor-hidden leaf layers into visibilityOverrides so hidden PSD folders
+ * never unexpectedly pop visible.
+ */
+function preserveHiddenGroupVisibility(
+  doc: PsdDocumentModel,
+  prevVisibility: Record<string, boolean>,
+): Record<string, boolean> {
+  const byId = new Map(doc.layers.map((l) => [l.id, l]));
+  const ownVis = (id: string): boolean => {
+    if (Object.prototype.hasOwnProperty.call(prevVisibility, id)) {
+      return prevVisibility[id];
+    }
+    return !(byId.get(id)?.hidden ?? false);
+  };
+
+  let nextVis = prevVisibility;
+  for (const l of doc.layers) {
+    if (l.isGroup || !l.parentId) continue;
+    if (!ownVis(l.id)) continue;
+    let curParent: string | null = l.parentId;
+    while (curParent) {
+      if (!ownVis(curParent)) {
+        if (nextVis === prevVisibility) {
+          nextVis = { ...prevVisibility };
+        }
+        nextVis[l.id] = false;
+        break;
+      }
+      curParent = byId.get(curParent)?.parentId ?? null;
+    }
+  }
+  return nextVis;
+}
+
 export function App() {
   const [psdDoc, setPsdDoc] = useState<PsdDocumentModel | null>(null);
   const [colorCard, setColorCard] = useState<ColorCardImage | null>(null);
@@ -102,7 +154,13 @@ export function App() {
     globalNotes,
     gradientMaps,
     visibilityOverrides,
+    blendModeOverrides,
+    opacityOverrides,
+    clippingOverrides,
     layerTags,
+    customLayers,
+    layerOrderOverride,
+    layerPaintOps,
   } = history.present;
 
   // Ephemeral selection & tool UI state (not polled into undo snapshots)
@@ -112,6 +170,31 @@ export function App() {
   const [activeStopId, setActiveStopId] = useState<string | null>(null);
   const [eyedropperIntent, setEyedropperIntent] = useState<EyedropperIntent>({ mode: 'idle' });
   const [cardCollapsed, setCardCollapsed] = useState(false);
+  const [paintSettings, setPaintSettings] = useState<PaintToolSettings>(DEFAULT_PAINT_SETTINGS);
+
+  // Unified resolved layer stack (combines PSD layers, custom layers, drag-order, Procreate blend modes, paint ops)
+  const layerStack = useMemo(
+    () =>
+      resolveEffectiveLayerStack(psdDoc, {
+        visibilityOverrides,
+        blendModeOverrides,
+        opacityOverrides,
+        clippingOverrides,
+        customLayers,
+        layerOrderOverride,
+        layerPaintOps,
+      }),
+    [
+      psdDoc,
+      visibilityOverrides,
+      blendModeOverrides,
+      opacityOverrides,
+      clippingOverrides,
+      customLayers,
+      layerOrderOverride,
+      layerPaintOps,
+    ],
+  );
 
   // Async & modal statuses
   const [isParsingPsd, setIsParsingPsd] = useState(false);
@@ -271,12 +354,11 @@ export function App() {
 
       // Reset undo stack cleanly for the new PSD while preserving any already-analyzed color card parts
       history.resetHistory({
+        ...EMPTY_STUDIO_SNAPSHOT,
         parts: repaintedParts,
         missingColors: history.present.missingColors,
         ignoredRegions: history.present.ignoredRegions,
         globalNotes: history.present.globalNotes,
-        gradientMaps: {},
-        visibilityOverrides: {},
         layerTags: mergedTags,
       });
 
@@ -784,6 +866,17 @@ export function App() {
 
   const handleClickSwatch = useCallback(
     (hex: string) => {
+      // Always sync tapped color-card swatch straight into Brush / Paint Bucket color
+      setPaintSettings((prev) => (prev.color === hex ? prev : { ...prev, color: hex }));
+
+      if (paintSettings.activeTool === 'brush' || paintSettings.activeTool === 'bucket') {
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(hex).catch(() => {});
+        }
+        pushToast(`已将画笔 / 油漆桶颜色设为 ${hex}`);
+        return;
+      }
+
       if (selectedLayerId && activeStopId && gradientMaps[selectedLayerId]) {
         history.applyEdit('填入色卡色块到渐变节点', (prev) => {
           const cur = prev.gradientMaps[selectedLayerId];
@@ -799,16 +892,238 @@ export function App() {
             },
           };
         });
-        pushToast(`已将 ${hex} 填入当前选中的渐变节点`);
+        pushToast(`已将 ${hex} 填入当前选中的渐变节点（并同步到画笔色）`);
         return;
       }
 
       if (navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(hex).catch(() => {});
       }
-      pushToast(`已复制色号 ${hex}`);
+      pushToast(`已复制色号 ${hex}（已同步至画笔色）`);
     },
-    [selectedLayerId, activeStopId, gradientMaps, history, pushToast],
+    [paintSettings.activeTool, selectedLayerId, activeStopId, gradientMaps, history, pushToast],
+  );
+
+  // === Procreate-style Layer Management & Painting Handlers (all wired into 60-step Undo/Redo) ===
+  const handleChangePaintSettings = useCallback((patch: Partial<PaintToolSettings>) => {
+    setPaintSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleCreateLayer = useCallback(() => {
+    if (!psdDoc) return;
+    const newId = createCustomLayerId();
+    const existingNums = customLayers
+      .map((c) => {
+        const m = /^新建图层\s*(\d+)$/.exec(c.name.trim());
+        return m ? Number(m[1]) : 0;
+      })
+      .filter((n) => n > 0);
+    const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : customLayers.length + 1;
+    const layerName = `新建图层 ${nextNum}`;
+
+    const newSpec: CustomLayerSpec = {
+      id: newId,
+      name: layerName,
+      blendMode: 'normal',
+      opacity: 1,
+      clipping: false,
+      hidden: false,
+      parentId: null,
+      depth: 0,
+    };
+
+    history.applyEdit(`新建图层「${layerName}」`, (prev) => {
+      const wasGrouped = prev.layerOrderOverride === null && prev.customLayers.length === 0;
+      const nextVisibility = wasGrouped
+        ? preserveHiddenGroupVisibility(psdDoc, prev.visibilityOverrides)
+        : prev.visibilityOverrides;
+      const curOrder = getEffectiveLeafOrderTopToBottom(
+        psdDoc,
+        prev.customLayers,
+        prev.layerOrderOverride,
+      );
+      const nextOrder = insertLayerIdAbove(curOrder, newId, selectedLayerId);
+      return {
+        ...prev,
+        visibilityOverrides: nextVisibility,
+        customLayers: [...prev.customLayers, newSpec],
+        layerOrderOverride: nextOrder,
+      };
+    });
+
+    setSelectedLayerId(newId);
+    pushToast(`已新建图层「${layerName}」，可用笔刷 / 橡皮 / 油漆桶直接绘制`);
+  }, [psdDoc, customLayers, selectedLayerId, history, pushToast]);
+
+  const handleDeleteCustomLayer = useCallback(
+    (layerId: string) => {
+      const target = customLayers.find((c) => c.id === layerId);
+      if (!target) return;
+
+      history.applyEdit(`删除图层「${target.name}」`, (prev) => {
+        const nextCustom = prev.customLayers.filter((c) => c.id !== layerId);
+        const nextOrder = prev.layerOrderOverride
+          ? prev.layerOrderOverride.filter((id) => id !== layerId)
+          : null;
+        const nextPaint = { ...prev.layerPaintOps };
+        delete nextPaint[layerId];
+        const nextMaps = { ...prev.gradientMaps };
+        delete nextMaps[layerId];
+        const nextVis = { ...prev.visibilityOverrides };
+        delete nextVis[layerId];
+        const nextBlend = { ...prev.blendModeOverrides };
+        delete nextBlend[layerId];
+        const nextOpacity = { ...prev.opacityOverrides };
+        delete nextOpacity[layerId];
+        const nextClip = { ...prev.clippingOverrides };
+        delete nextClip[layerId];
+        const nextTags = { ...prev.layerTags };
+        delete nextTags[layerId];
+
+        return {
+          ...prev,
+          customLayers: nextCustom,
+          layerOrderOverride: nextOrder,
+          layerPaintOps: nextPaint,
+          gradientMaps: nextMaps,
+          visibilityOverrides: nextVis,
+          blendModeOverrides: nextBlend,
+          opacityOverrides: nextOpacity,
+          clippingOverrides: nextClip,
+          layerTags: nextTags,
+          parts: prev.parts.map((p) =>
+            p.mappedLayerIds.includes(layerId)
+              ? { ...p, mappedLayerIds: p.mappedLayerIds.filter((id) => id !== layerId) }
+              : p,
+          ),
+        };
+      });
+
+      if (selectedLayerId === layerId) {
+        const fallback = layerStack.leafOrderTopToBottom.find((id) => id !== layerId) ?? null;
+        setSelectedLayerId(fallback);
+      }
+      pushToast(`已删除图层「${target.name}」（可撤回）`, 2800);
+    },
+    [customLayers, selectedLayerId, layerStack.leafOrderTopToBottom, history, pushToast],
+  );
+
+  const handleRenameCustomLayer = useCallback(
+    (layerId: string, name: string) => {
+      history.applyEdit(
+        `重命名图层为「${name || '未命名'}」`,
+        (prev) => ({
+          ...prev,
+          customLayers: prev.customLayers.map((c) => (c.id === layerId ? { ...c, name } : c)),
+        }),
+        { coalesceKey: `rename-layer:${layerId}`, coalesceMs: 900 },
+      );
+    },
+    [history],
+  );
+
+  const handleReorderLayers = useCallback(
+    (activeId: string, overId: string) => {
+      if (!psdDoc || activeId === overId) return;
+      const movedName =
+        layerStack.uiLayers.find((l) => l.id === activeId)?.name ?? '图层';
+      history.applyEdit(`调整「${movedName}」图层顺序`, (prev) => {
+        const wasGrouped = prev.layerOrderOverride === null && prev.customLayers.length === 0;
+        const nextVisibility = wasGrouped
+          ? preserveHiddenGroupVisibility(psdDoc, prev.visibilityOverrides)
+          : prev.visibilityOverrides;
+        const curOrder = getEffectiveLeafOrderTopToBottom(
+          psdDoc,
+          prev.customLayers,
+          prev.layerOrderOverride,
+        );
+        const nextOrder = moveLayerIdInOrder(curOrder, activeId, overId);
+        return {
+          ...prev,
+          visibilityOverrides: nextVisibility,
+          layerOrderOverride: nextOrder,
+        };
+      });
+    },
+    [psdDoc, layerStack.uiLayers, history],
+  );
+
+  const handleUpdateLayerBlendMode = useCallback(
+    (layerId: string, mode: BlendMode) => {
+      const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
+      const modeLabel = getProcreateBlendModeLabel(mode);
+      history.applyEdit(`切换「${layerName}」混合模式为 ${modeLabel}`, (prev) => ({
+        ...prev,
+        blendModeOverrides: { ...prev.blendModeOverrides, [layerId]: mode },
+      }));
+    },
+    [layerStack.uiLayers, history],
+  );
+
+  const handleUpdateLayerOpacity = useCallback(
+    (layerId: string, opacity: number, options?: EditOptions) => {
+      const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
+      const clamped = Math.max(0, Math.min(1, opacity));
+      history.applyEdit(
+        `调节「${layerName}」不透明度 (${Math.round(clamped * 100)}%)`,
+        (prev) => ({
+          ...prev,
+          opacityOverrides: { ...prev.opacityOverrides, [layerId]: clamped },
+        }),
+        options,
+      );
+    },
+    [layerStack.uiLayers, history],
+  );
+
+  const handleToggleLayerClipping = useCallback(
+    (layerId: string, clipping: boolean) => {
+      const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
+      history.applyEdit(`${clipping ? '开启' : '取消'}「${layerName}」剪贴蒙版`, (prev) => ({
+        ...prev,
+        clippingOverrides: { ...prev.clippingOverrides, [layerId]: clipping },
+      }));
+    },
+    [layerStack.uiLayers, history],
+  );
+
+  const handleCommitPaintOp = useCallback(
+    (layerId: string, op: PaintOperation, label: string) => {
+      history.applyEdit(label, (prev) => ({
+        ...prev,
+        layerPaintOps: {
+          ...prev.layerPaintOps,
+          [layerId]: [...(prev.layerPaintOps[layerId] ?? []), op],
+        },
+      }));
+    },
+    [history],
+  );
+
+  const handleClearLayerPaint = useCallback(
+    (layerId: string) => {
+      const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
+      history.applyEdit(`清空「${layerName}」绘制内容`, (prev) => {
+        if (!prev.layerPaintOps[layerId]?.length) return prev;
+        const nextPaint = { ...prev.layerPaintOps };
+        delete nextPaint[layerId];
+        return { ...prev, layerPaintOps: nextPaint };
+      });
+      pushToast(`已清空「${layerName}」上的绘制内容（可撤回）`, 2600);
+    },
+    [layerStack.uiLayers, history, pushToast],
+  );
+
+  const handlePickCanvasColor = useCallback(
+    (hex: string) => {
+      setPaintSettings((prev) => ({
+        ...prev,
+        color: hex,
+        activeTool: prev.activeTool === 'eyedropper' ? 'brush' : prev.activeTool,
+      }));
+      pushToast(`已吸取画布颜色 ${hex}（已同步至画笔 / 油漆桶）`, 2600);
+    },
+    [pushToast],
   );
 
   const handleCardSampleComplete = useCallback(
@@ -921,6 +1236,12 @@ export function App() {
           doc: psdDoc,
           gradientMaps,
           visibilityOverrides,
+          blendModeOverrides,
+          opacityOverrides,
+          clippingOverrides,
+          customLayers,
+          layerOrderOverride,
+          layerPaintOps,
           keepOriginalBackup,
         }).pipe(
           Effect.map((blob) => ({ ok: true as const, blob })),
@@ -936,7 +1257,18 @@ export function App() {
       triggerBlobDownload(outcome.blob, outName);
       pushToast(`分层 PSD 导出成功：${outName}`);
     },
-    [psdDoc, gradientMaps, visibilityOverrides, pushToast],
+    [
+      psdDoc,
+      gradientMaps,
+      visibilityOverrides,
+      blendModeOverrides,
+      opacityOverrides,
+      clippingOverrides,
+      customLayers,
+      layerOrderOverride,
+      layerPaintOps,
+      pushToast,
+    ],
   );
 
   const handleExportPng = useCallback(
@@ -948,6 +1280,12 @@ export function App() {
           doc: psdDoc,
           gradientMaps,
           visibilityOverrides,
+          blendModeOverrides,
+          opacityOverrides,
+          clippingOverrides,
+          customLayers,
+          layerOrderOverride,
+          layerPaintOps,
           backgroundColor,
         }).pipe(
           Effect.map((blob) => ({ ok: true as const, blob })),
@@ -963,7 +1301,18 @@ export function App() {
       triggerBlobDownload(outcome.blob, outName);
       pushToast(`高清原分辨率 PNG 导出成功：${outName}`);
     },
-    [psdDoc, gradientMaps, visibilityOverrides, pushToast],
+    [
+      psdDoc,
+      gradientMaps,
+      visibilityOverrides,
+      blendModeOverrides,
+      opacityOverrides,
+      clippingOverrides,
+      customLayers,
+      layerOrderOverride,
+      layerPaintOps,
+      pushToast,
+    ],
   );
 
   const handleExportSwatches = useCallback(() => {
@@ -1083,7 +1432,7 @@ export function App() {
             parts={parts}
             missingColors={missingColors}
             ignoredRegions={ignoredRegions}
-            psdLayers={psdDoc?.layers ?? []}
+            psdLayers={layerStack.uiLayers}
             layerTags={layerTags}
             gradientMaps={gradientMaps}
             selectedPartId={selectedPartId}
@@ -1113,7 +1462,7 @@ export function App() {
             missingColors={missingColors}
             ignoredRegions={ignoredRegions}
             globalNotes={globalNotes}
-            psdLayers={psdDoc?.layers ?? []}
+            psdLayers={layerStack.uiLayers}
             layerTags={layerTags}
             selectedPartId={selectedPartId}
             highlightedMissingId={highlightedMissingId}
@@ -1155,16 +1504,23 @@ export function App() {
           />
         </aside>
 
-        {/* Center Stage: WebGL2 Real-Time PSD Preview */}
+        {/* Center Stage: WebGL2 Real-Time PSD Preview + Brush/Eraser/Bucket Studio */}
         <PsdCanvasPanel
           doc={psdDoc}
+          layerStack={layerStack}
           gradientMaps={gradientMaps}
           visibilityOverrides={visibilityOverrides}
+          layerPaintOps={layerPaintOps}
           selectedLayerId={selectedLayerId}
+          paintSettings={paintSettings}
           isParsingPsd={isParsingPsd}
+          onChangePaintSettings={handleChangePaintSettings}
+          onCommitPaintOp={handleCommitPaintOp}
+          onPickCanvasColor={handlePickCanvasColor}
+          onNotify={pushToast}
           onSelectLayer={(layerId) => {
             setSelectedLayerId(layerId);
-            const layer = psdDoc?.layers.find((l) => l.id === layerId);
+            const layer = layerStack.uiLayers.find((l) => l.id === layerId);
             const tag = layerTags[layerId];
             if (layer) {
               pushToast(
@@ -1176,13 +1532,13 @@ export function App() {
           onLoadDemo={handleLoadDemo}
         />
 
-        {/* Right Pane: PSD Layer Tree + Gradient Map Editor */}
+        {/* Right Pane: PSD Layer Tree + Procreate Blend Modes + Gradient Map Editor */}
         <LayerGradientPanel
           doc={psdDoc}
+          effectiveLayers={layerStack.uiLayers}
           parts={parts}
           selectedLayerId={selectedLayerId}
           gradientMaps={gradientMaps}
-          visibilityOverrides={visibilityOverrides}
           layerTags={layerTags}
           isIdentifyingLayers={isIdentifyingLayers}
           activeStopId={activeStopId}
@@ -1214,12 +1570,20 @@ export function App() {
           onUpdateLayerTag={handleUpdateLayerTag}
           onSelectLayer={setSelectedLayerId}
           onToggleLayerVisibility={(layerId, nextVis) => {
-            const layerName = psdDoc?.layers.find((l) => l.id === layerId)?.name ?? '图层';
+            const layerName = layerStack.uiLayers.find((l) => l.id === layerId)?.name ?? '图层';
             history.applyEdit(`${nextVis ? '显示' : '隐藏'}「${layerName}」`, (prev) => ({
               ...prev,
               visibilityOverrides: { ...prev.visibilityOverrides, [layerId]: nextVis },
             }));
           }}
+          onCreateLayer={handleCreateLayer}
+          onDeleteCustomLayer={handleDeleteCustomLayer}
+          onRenameCustomLayer={handleRenameCustomLayer}
+          onReorderLayers={handleReorderLayers}
+          onUpdateLayerBlendMode={handleUpdateLayerBlendMode}
+          onUpdateLayerOpacity={handleUpdateLayerOpacity}
+          onToggleLayerClipping={handleToggleLayerClipping}
+          onClearLayerPaint={handleClearLayerPaint}
           onUpdateGradientMap={(layerId, next, label, options) => {
             history.applyEdit(
               label,

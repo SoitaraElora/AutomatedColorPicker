@@ -141,8 +141,29 @@ export function AiSettingsModal({
               className="form-input"
               value={draft.model}
               onChange={(e) => setDraft((prev) => ({ ...prev, model: e.target.value }))}
-              placeholder="gemini-2.5-flash / qwen-vl-max-latest / gpt-4o-mini"
+              placeholder="gemini-helium / gemini-3.5-flash-lite / qwen-vl-max-latest"
             />
+            {draft.protocol === 'gemini' && (
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+                {(
+                  [
+                    ['gemini-helium', 'Gemini 氦 (默认)'],
+                    ['gemini-3.5-flash-lite', '3.5 Flash-Lite (超省)'],
+                    ['gemini-3.8-flash', '3.8 Flash'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`btn btn-sm ${draft.model.trim() === id ? 'btn-accent' : 'btn-surface'}`}
+                    style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                    onClick={() => setDraft((prev) => ({ ...prev, model: id }))}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="form-field">

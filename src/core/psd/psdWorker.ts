@@ -1,3 +1,5 @@
+import type { BlendMode } from 'ag-psd';
+import type { CustomLayerSpec, PaintOperation } from '../paint/paintTypes.ts';
 import type { GradientMapConfig, PsdLayerNode } from '../types.ts';
 import {
   exportBakedPsdBufferCore,
@@ -20,6 +22,13 @@ export interface ExportPsdRequest {
   readonly file: Blob;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides?: Record<string, BlendMode>;
+  readonly opacityOverrides?: Record<string, number>;
+  readonly clippingOverrides?: Record<string, boolean>;
+  readonly customLayers?: readonly CustomLayerSpec[];
+  readonly layerOrderOverride?: readonly string[] | null;
+  readonly layerPaintOps?: Record<string, readonly PaintOperation[]>;
+  readonly previewScale?: number;
   readonly keepOriginalBackup: boolean;
 }
 
@@ -29,6 +38,13 @@ export interface ExportPngRequest {
   readonly file: Blob;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides?: Record<string, BlendMode>;
+  readonly opacityOverrides?: Record<string, number>;
+  readonly clippingOverrides?: Record<string, boolean>;
+  readonly customLayers?: readonly CustomLayerSpec[];
+  readonly layerOrderOverride?: readonly string[] | null;
+  readonly layerPaintOps?: Record<string, readonly PaintOperation[]>;
+  readonly previewScale?: number;
   readonly backgroundColor: string | null;
 }
 
@@ -125,6 +141,13 @@ workerScope.onmessage = async (event: MessageEvent<PsdWorkerRequest>) => {
         rawBuffer,
         gradientMaps: req.gradientMaps,
         visibilityOverrides: req.visibilityOverrides,
+        blendModeOverrides: req.blendModeOverrides,
+        opacityOverrides: req.opacityOverrides,
+        clippingOverrides: req.clippingOverrides,
+        customLayers: req.customLayers,
+        layerOrderOverride: req.layerOrderOverride,
+        layerPaintOps: req.layerPaintOps,
+        previewScale: req.previewScale,
         keepOriginalBackup: req.keepOriginalBackup,
       });
       workerScope.postMessage(
@@ -141,6 +164,13 @@ workerScope.onmessage = async (event: MessageEvent<PsdWorkerRequest>) => {
         rawBuffer,
         gradientMaps: req.gradientMaps,
         visibilityOverrides: req.visibilityOverrides,
+        blendModeOverrides: req.blendModeOverrides,
+        opacityOverrides: req.opacityOverrides,
+        clippingOverrides: req.clippingOverrides,
+        customLayers: req.customLayers,
+        layerOrderOverride: req.layerOrderOverride,
+        layerPaintOps: req.layerPaintOps,
+        previewScale: req.previewScale,
         backgroundColor: req.backgroundColor,
       });
       workerScope.postMessage(

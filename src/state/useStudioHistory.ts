@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BlendMode } from 'ag-psd';
+import type { CustomLayerSpec, PaintOperation } from '../core/paint/paintTypes.ts';
 import type {
   ColorPart,
   GradientMapConfig,
@@ -18,7 +20,13 @@ export interface StudioSnapshot {
   readonly globalNotes: string;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides: Record<string, BlendMode>;
+  readonly opacityOverrides: Record<string, number>;
+  readonly clippingOverrides: Record<string, boolean>;
   readonly layerTags: Record<string, LayerSemanticTag>;
+  readonly customLayers: readonly CustomLayerSpec[];
+  readonly layerOrderOverride: readonly string[] | null;
+  readonly layerPaintOps: Record<string, readonly PaintOperation[]>;
 }
 
 export const EMPTY_STUDIO_SNAPSHOT: StudioSnapshot = {
@@ -28,7 +36,13 @@ export const EMPTY_STUDIO_SNAPSHOT: StudioSnapshot = {
   globalNotes: '',
   gradientMaps: {},
   visibilityOverrides: {},
+  blendModeOverrides: {},
+  opacityOverrides: {},
+  clippingOverrides: {},
   layerTags: {},
+  customLayers: [],
+  layerOrderOverride: null,
+  layerPaintOps: {},
 };
 
 export interface HistoryEntry {

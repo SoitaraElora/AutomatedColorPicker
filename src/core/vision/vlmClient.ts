@@ -5,12 +5,12 @@ import { buildVisionSystemPrompt, buildVisionUserPrompt } from './prompt.ts';
 import { VlmAnalysisResponseSchema, type VlmAnalysisResponse } from './schema.ts';
 
 /**
- * Downscales the color card image into a crisp ~1024px JPEG base64 string for fast,
- * low-cost VLM requests while keeping small text remarks legible.
+ * Downscales the color card image into a crisp ~960px JPEG base64 string for fast,
+ * low-token VLM requests while keeping small Chinese table headers legible.
  */
 export function encodeImageForVlm(
   imageData: ImageData,
-  maxDimension = 1080,
+  maxDimension = 960,
 ): { readonly base64: string; readonly mimeType: 'image/jpeg' } {
   const { width, height } = imageData;
   const scale = Math.max(width, height) > maxDimension ? maxDimension / Math.max(width, height) : 1;
@@ -35,7 +35,7 @@ export function encodeImageForVlm(
     dCtx.drawImage(srcCanvas, 0, 0, dstW, dstH);
   }
 
-  const dataUrl = dstCanvas.toDataURL('image/jpeg', 0.88);
+  const dataUrl = dstCanvas.toDataURL('image/jpeg', 0.82);
   srcCanvas.width = 0;
   srcCanvas.height = 0;
   dstCanvas.width = 0;
@@ -43,6 +43,47 @@ export function encodeImageForVlm(
 
   const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
   return { base64, mimeType: 'image/jpeg' };
+}
+
+/**
+ * Builds an API-compliant `generationConfig` for Gemini REST calls:
+ * - On Gemini Helium & Gemini 3/4 models, omits deprecated `temperature` and sets an
+ *   efficient `thinkingConfig.thinkingLevel` (`LOW` / `MINIMAL`) to avoid paying for
+ *   excessive default `HIGH` reasoning tokens.
+ * - On legacy Gemini 2.x models, keeps `temperature: 0.15` without `thinkingLevel`.
+ */
+export function buildGeminiGenerationConfig(
+  modelId: string,
+  options: {
+    readonly jsonMode: boolean;
+    readonly thinkingPreference: 'minimal' | 'low';
+    readonly maxOutputTokens?: number;
+  },
+): Record<string, unknown> {
+  const clean = modelId.trim().toLowerCase().replace(/^models\//, '');
+  const isHelium = /^gemini-helium\b/.test(clean);
+  const isGemini3Or4 =
+    isHelium || /^gemini-4[-.]/.test(clean) || /^gemini-3(\.\d+)?[-.]/.test(clean);
+
+  const cfg: Record<string, unknown> = {};
+  if (options.jsonMode) {
+    cfg.responseMimeType = 'application/json';
+  }
+  if (isGemini3Or4) {
+    // Only Gemini Helium & <= 3.6 Flash accept MINIMAL; 3.8 Flash / 4-Hydrogen use LOW.
+    const level =
+      options.thinkingPreference === 'minimal' &&
+      (isHelium || /^gemini-3\.[0-6]-flash\b/.test(clean))
+        ? 'MINIMAL'
+        : 'LOW';
+    cfg.thinkingConfig = { thinkingLevel: level };
+  } else {
+    cfg.temperature = 0.15;
+  }
+  if (typeof options.maxOutputTokens === 'number') {
+    cfg.maxOutputTokens = options.maxOutputTokens;
+  }
+  return cfg;
 }
 
 /**
@@ -87,11 +128,13 @@ async function callOpenAiCompatible(
   const endpoint = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
+  const modelName = config.model.trim();
+  const isGeminiModern = /gemini-(helium|4[-.]|3\.)/i.test(modelName);
 
   const makeBody = (withJsonFormat: boolean) =>
     JSON.stringify({
-      model: config.model.trim(),
-      temperature: 0.15,
+      model: modelName,
+      ...(!isGeminiModern ? { temperature: 0.15 } : {}),
       ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}),
       messages: [
         { role: 'system', content: systemPrompt },
@@ -198,10 +241,10 @@ async function callGeminiNative(
           ],
         },
       ],
-      generationConfig: {
-        temperature: 0.15,
-        responseMimeType: 'application/json',
-      },
+      generationConfig: buildGeminiGenerationConfig(modelId, {
+        jsonMode: true,
+        thinkingPreference: 'low',
+      }),
     }),
   });
 
@@ -247,7 +290,7 @@ export function requestVlmAnalysisEffect(
 ): Effect.Effect<VlmAnalysisResponse, VisionApiError | VisionSchemaError> {
   const systemPrompt = buildVisionSystemPrompt();
   const userPrompt = buildVisionUserPrompt(psdLayers, layerTags);
-  const { base64, mimeType } = encodeImageForVlm(imageData, 1080);
+  const { base64, mimeType } = encodeImageForVlm(imageData, 960);
 
   const singleAttempt = Effect.tryPromise({
     try: async () => {
@@ -356,7 +399,11 @@ export function testVlmConnectionEffect(
             signal: controller.signal,
             body: JSON.stringify({
               contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
-              generationConfig: { maxOutputTokens: 8 },
+              generationConfig: buildGeminiGenerationConfig(modelId, {
+                jsonMode: false,
+                thinkingPreference: 'minimal',
+                maxOutputTokens: 64,
+              }),
             }),
           });
           if (!resp.ok) {

@@ -8,7 +8,7 @@ import {
   type PsdLayerNode,
   type VisionProviderConfig,
 } from '../types.ts';
-import { extractJsonObjectString } from './vlmClient.ts';
+import { buildGeminiGenerationConfig, extractJsonObjectString } from './vlmClient.ts';
 
 const VlmLayerItemSchema = Schema.Struct({
   cellNumber: Schema.Number,
@@ -25,32 +25,15 @@ const VlmLayerSheetResponseSchema = Schema.Struct({
 });
 
 const LAYER_SYSTEM_PROMPT = [
-  '你是专业的二次元插画 PSD 分层识别助手。',
-  '用户会提供一张 4×4 网格拼图（Contact Sheet）以及各图层的层级位置（从底到顶）、混合模式、不透明度与画面占比：',
-  '- 左上角第一格【整图原貌】是完整插画。',
-  '- 其余带橙色编号【#1、#2、#3...】的格子，每格用 18% 淡化的整图做位置参考，用 100% 实色与橙色框标出**单个 PSD 图层**所画的部位。',
-  '请结合视觉位置 + 层级高低（靠底/中层/靠顶） + 混合模式与不透明度，判别每个编号图层的语义分类与角色用途，严格返回 JSON：',
-  '{',
-  '  "layers": [',
-  '    {',
-  '      "cellNumber": 1,',
-  '      "category": "hair | body | clothing | accessory | other",',
-  '      "subPart": "前发 | 后发 | 挑染 | 皮肤 | 眼睛 | 腮红/唇色 | 上衣/主体 | 裙摆/下装 | 内衬/辅色 | 头饰/发饰 | 蝴蝶结/丝带 | 宝石/金属 | 配饰/装饰 | 线稿 | 眼泪/泪光 | 背后投影/阴影 | 阴影叠色 | 高光 | 背景/特效",',
-  '      "label": "简短准确中文标签，如：前发刘海 / 后发长发 / 挑染 / 衣服-1 / 配饰-1 / 眼泪/泪光 / 背后投影 / 线稿",',
-  '      "role": "paint | lineart | effect | background",',
-  '      "slotIndex": 1,',
-  '      "confidence": 0.92',
-  '    }',
-  '  ]',
-  '}',
-  '重点特殊图层判定规则（务必严格区分，避免一键套用误染！）：',
-  '1. **眼眶里的眼泪 / 泪光 / 眼部高光**：位于眼眶下缘、眼角或瞳孔表面的极小块亮白/浅蓝/半透明水滴或弧光（通常层级靠顶、占比极小）；**绝不要**归类为 `眼睛 (paint)`！必须填 `category: "other"`, `subPart: "眼泪/泪光"`, `label: "眼泪/泪光"`, `role: "effect"`。',
-  '2. **头发或身体整个背后的阴影 / 角色投影**：位于层级靠底（仅高于背景纸层）、呈整个人物或整片头发外轮廓轻微偏移的柔和暗影/投影（常带低不透明度或 `multiply`）；**绝不要**归类为 `后发` 或 `皮肤 (paint)`！必须填 `category: "other"`, `subPart: "背后投影/阴影"`, `label: "背后投影/阴影"`, `role: "effect"`。',
-  '3. **局部叠色阴影 / 刘海投影 / 发光高光特效**：纯用于叠加明暗的半透明/正片叠底阴影层，或星光粒子/白光高光/氛围光晕，填 `role: "effect"`（`subPart` 选 `"阴影叠色"` 或 `"高光"`）。',
-  '4. **线稿**：纯线条轮廓或睫毛勾线，填 `role: "lineart"`。',
-  '5. **纯背景**：铺满画布底部的纸底色或纯背景装饰，填 `role: "background"`。',
-  '6. **多件同大类部件**：若有多个不同的服饰或配饰图层，用 `slotIndex` (1, 2, 3...) 清晰区分，方便与色卡的 `衣服1/2/3`、`配饰1/2/3` 精准槽位配对。',
-  '- 仅输出严格 JSON 对象，不要输出其他解释。',
+  '你是二次元 PSD 分层语义识别助手，仅输出严格 JSON。',
+  '图片是 4×4 网格拼图：左上第一格为整图原貌，其余 `#1,#2...` 格用 18% 淡化底图做定位、100% 实色+橙框标出单个图层。',
+  '结合视觉位置 + 层级（靠底/中层/靠顶）+ 混合模式/不透明度/占比判别每个编号，输出：',
+  '{"layers":[{"cellNumber":1,"category":"hair|body|clothing|accessory|other","subPart":"前发|后发|挑染|皮肤|眼睛|腮红/唇色|上衣/主体|裙摆/下装|内衬/辅色|头饰/发饰|蝴蝶结/丝带|宝石/金属|配饰/装饰|线稿|眼泪/泪光|背后投影/阴影|阴影叠色|高光|背景/特效","label":"简短中文标签","role":"paint|lineart|effect|background","slotIndex":1,"confidence":0.92}]}',
+  '特殊保护层必须准确识别防误染：',
+  '1. 眼眶眼泪/泪光/瞳孔高光（靠顶、极小亮斑）→ `category:"other",subPart:"眼泪/泪光",role:"effect"`（绝非眼睛 paint）。',
+  '2. 人物或整片头发背后的柔和整体阴影/投影（靠底、常低透明度或 multiply）→ `category:"other",subPart:"背后投影/阴影",role:"effect"`（绝非后发/皮肤）。',
+  '3. 局部阴影叠色/发光高光 → `role:"effect"`；纯线稿/睫毛线 → `role:"lineart"`；纸底背景 → `role:"background"`。',
+  '4. 多件服饰/配饰用 `slotIndex`(1,2,3...) 区分。',
 ].join('\n');
 
 function buildHeaders(config: VisionProviderConfig, includeBearer: boolean): Record<string, string> {
@@ -91,10 +74,10 @@ async function callSingleSheetVlm(
             ],
           },
         ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-        },
+        generationConfig: buildGeminiGenerationConfig(modelId, {
+          jsonMode: true,
+          thinkingPreference: 'minimal',
+        }),
       }),
     });
     if (!resp.ok) {
@@ -115,11 +98,13 @@ async function callSingleSheetVlm(
   const endpoint = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
+  const modelName = config.model.trim();
+  const isGeminiModern = /gemini-(helium|4[-.]|3\.)/i.test(modelName);
 
   const makeBody = (withJsonFormat: boolean) =>
     JSON.stringify({
-      model: config.model.trim(),
-      temperature: 0.1,
+      model: modelName,
+      ...(!isGeminiModern ? { temperature: 0.1 } : {}),
       ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}),
       messages: [
         { role: 'system', content: LAYER_SYSTEM_PROMPT },

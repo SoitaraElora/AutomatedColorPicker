@@ -5,6 +5,7 @@ import type {
 } from '../core/types.ts';
 
 const STORAGE_KEY = 'chromamap_vlm_config_v1';
+const HELIUM_MIGRATED_KEY = 'chromamap_vlm_helium_migrated_v1';
 const RAMP_DIR_STORAGE_KEY = 'chromamap_ramp_direction_v1';
 
 export interface VisionProviderPreset {
@@ -22,11 +23,11 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
   {
     id: 'gemini-native',
     name: 'Google Gemini (原生)',
-    badge: '推荐 · Ultra 赠金极省',
+    badge: '默认 · Gemini 氦',
     protocol: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModel: 'gemini-3.5-flash-lite',
-    hint: '默认 gemini-3.5-flash-lite（约3分/张且有免费额度）；追求极致识图可改填 gemini-4-hydrogen 或 gemini-3.8-flash。',
+    defaultModel: 'gemini-helium',
+    hint: '默认 gemini-helium（Gemini 氦，已自动启用低思考档位兼顾精准与省 Token）；极致省流也可切换 gemini-3.5-flash-lite。',
   },
   {
     id: 'qwen-dashscope',
@@ -61,8 +62,8 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
     badge: '多模型通用',
     protocol: 'openai-compatible',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'google/gemini-3.5-flash-lite',
-    hint: '一个 Key 自由切换 Gemini / GPT-4o / Claude / Qwen-VL。',
+    defaultModel: 'google/gemini-helium',
+    hint: '一个 Key 自由切换 Gemini Helium / GPT-4o / Claude / Qwen-VL。',
   },
   {
     id: 'cf-proxy',
@@ -70,7 +71,7 @@ export const VISION_PROVIDER_PRESETS: readonly VisionProviderPreset[] = [
     badge: '零成本共享',
     protocol: 'openai-compatible',
     baseUrl: 'https://your-worker.your-subdomain.workers.dev/v1',
-    defaultModel: 'gemini-3.5-flash-lite',
+    defaultModel: 'gemini-helium',
     hint: '部署仓库内附带的 cloudflare-worker/proxy.ts 后，朋友只需输入口令即可免填 API Key 使用。',
     needsPasscode: true,
   },
@@ -90,9 +91,15 @@ export const DEFAULT_VISION_CONFIG: VisionProviderConfig = {
   protocol: 'gemini',
   baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
   apiKey: '',
-  model: 'gemini-3.5-flash-lite',
+  model: 'gemini-helium',
   proxyPasscode: '',
 };
+
+const LEGACY_GEMINI_DEFAULTS = new Set([
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+]);
 
 export function loadVisionConfig(): VisionProviderConfig {
   if (typeof window === 'undefined') return DEFAULT_VISION_CONFIG;
@@ -100,12 +107,38 @@ export function loadVisionConfig(): VisionProviderConfig {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_VISION_CONFIG;
     const parsed = JSON.parse(raw) as Partial<VisionProviderConfig>;
+    const presetId = parsed.presetId ?? DEFAULT_VISION_CONFIG.presetId;
+    const protocol = parsed.protocol === 'openai-compatible' ? 'openai-compatible' : 'gemini';
+    let model = typeof parsed.model === 'string' && parsed.model.trim()
+      ? parsed.model
+      : DEFAULT_VISION_CONFIG.model;
+
+    // One-time upgrade of untouched legacy Gemini default to gemini-helium (preserving API key)
+    if (
+      protocol === 'gemini' &&
+      LEGACY_GEMINI_DEFAULTS.has(model.trim()) &&
+      !window.localStorage.getItem(HELIUM_MIGRATED_KEY)
+    ) {
+      model = 'gemini-helium';
+      const upgraded: VisionProviderConfig = {
+        presetId,
+        protocol,
+        baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : DEFAULT_VISION_CONFIG.baseUrl,
+        apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+        model,
+        proxyPasscode: typeof parsed.proxyPasscode === 'string' ? parsed.proxyPasscode : '',
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(upgraded));
+      window.localStorage.setItem(HELIUM_MIGRATED_KEY, '1');
+      return upgraded;
+    }
+
     return {
-      presetId: parsed.presetId ?? DEFAULT_VISION_CONFIG.presetId,
-      protocol: parsed.protocol === 'openai-compatible' ? 'openai-compatible' : 'gemini',
+      presetId,
+      protocol,
       baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : DEFAULT_VISION_CONFIG.baseUrl,
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
-      model: typeof parsed.model === 'string' ? parsed.model : DEFAULT_VISION_CONFIG.model,
+      model,
       proxyPasscode: typeof parsed.proxyPasscode === 'string' ? parsed.proxyPasscode : '',
     };
   } catch {

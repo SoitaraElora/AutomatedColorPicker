@@ -194,6 +194,12 @@ export function exportBakedPsdEffect(params: {
   readonly doc: PsdDocumentModel;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides?: Record<string, import('ag-psd').BlendMode>;
+  readonly opacityOverrides?: Record<string, number>;
+  readonly clippingOverrides?: Record<string, boolean>;
+  readonly customLayers?: readonly import('../paint/paintTypes.ts').CustomLayerSpec[];
+  readonly layerOrderOverride?: readonly string[] | null;
+  readonly layerPaintOps?: Record<string, readonly import('../paint/paintTypes.ts').PaintOperation[]>;
   readonly keepOriginalBackup: boolean;
 }): Effect.Effect<Blob, PsdExportError> {
   return Effect.tryPromise({
@@ -206,6 +212,13 @@ export function exportBakedPsdEffect(params: {
             file: params.doc.sourceFile,
             gradientMaps: params.gradientMaps,
             visibilityOverrides: params.visibilityOverrides,
+            blendModeOverrides: params.blendModeOverrides,
+            opacityOverrides: params.opacityOverrides,
+            clippingOverrides: params.clippingOverrides,
+            customLayers: params.customLayers,
+            layerOrderOverride: params.layerOrderOverride,
+            layerPaintOps: params.layerPaintOps,
+            previewScale: params.doc.previewScale,
             keepOriginalBackup: params.keepOriginalBackup,
           });
           if (res.type === 'export-psd-ok') {
@@ -222,6 +235,13 @@ export function exportBakedPsdEffect(params: {
         rawBuffer,
         gradientMaps: params.gradientMaps,
         visibilityOverrides: params.visibilityOverrides,
+        blendModeOverrides: params.blendModeOverrides,
+        opacityOverrides: params.opacityOverrides,
+        clippingOverrides: params.clippingOverrides,
+        customLayers: params.customLayers,
+        layerOrderOverride: params.layerOrderOverride,
+        layerPaintOps: params.layerPaintOps,
+        previewScale: params.doc.previewScale,
         keepOriginalBackup: params.keepOriginalBackup,
       });
       return new Blob([psdBytes], { type: 'image/vnd.adobe.photoshop' });
@@ -242,6 +262,12 @@ export function exportFullResPngEffect(params: {
   readonly doc: PsdDocumentModel;
   readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides?: Record<string, import('ag-psd').BlendMode>;
+  readonly opacityOverrides?: Record<string, number>;
+  readonly clippingOverrides?: Record<string, boolean>;
+  readonly customLayers?: readonly import('../paint/paintTypes.ts').CustomLayerSpec[];
+  readonly layerOrderOverride?: readonly string[] | null;
+  readonly layerPaintOps?: Record<string, readonly import('../paint/paintTypes.ts').PaintOperation[]>;
   readonly backgroundColor: string | null;
 }): Effect.Effect<Blob, PsdExportError> {
   return Effect.tryPromise({
@@ -258,6 +284,13 @@ export function exportFullResPngEffect(params: {
             file: params.doc.sourceFile,
             gradientMaps: params.gradientMaps,
             visibilityOverrides: params.visibilityOverrides,
+            blendModeOverrides: params.blendModeOverrides,
+            opacityOverrides: params.opacityOverrides,
+            clippingOverrides: params.clippingOverrides,
+            customLayers: params.customLayers,
+            layerOrderOverride: params.layerOrderOverride,
+            layerPaintOps: params.layerPaintOps,
+            previewScale: params.doc.previewScale,
             backgroundColor: params.backgroundColor,
           });
           if (res.type === 'export-png-ok') {
@@ -277,6 +310,13 @@ export function exportFullResPngEffect(params: {
           rawBuffer,
           gradientMaps: params.gradientMaps,
           visibilityOverrides: params.visibilityOverrides,
+          blendModeOverrides: params.blendModeOverrides,
+          opacityOverrides: params.opacityOverrides,
+          clippingOverrides: params.clippingOverrides,
+          customLayers: params.customLayers,
+          layerOrderOverride: params.layerOrderOverride,
+          layerPaintOps: params.layerPaintOps,
+          previewScale: params.doc.previewScale,
           backgroundColor: params.backgroundColor,
         });
         width = res.width;

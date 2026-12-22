@@ -11,8 +11,11 @@ import {
 } from 'ag-psd';
 import { applyGradientMapToPixels } from '../color/gradient.ts';
 import { clampByte, rgbToHex } from '../color/oklab.ts';
+import { replayLayerPaintOps } from '../paint/paintEngine.ts';
+import type { CustomLayerSpec, PaintOperation } from '../paint/paintTypes.ts';
 import type { GradientMapConfig, PsdLayerNode } from '../types.ts';
 import { StreamingCpuCompositor } from '../../renderer/compositorCpu.ts';
+import { normalizeBlendMode } from './blendModes.ts';
 
 let canvasInitialized = false;
 
@@ -498,42 +501,270 @@ export function parsePsdBufferCore(
   };
 }
 
-function streamCompositeChildren(
-  compositor: StreamingCpuCompositor,
+export interface PsdExportLayerOverrides {
+  readonly gradientMaps: Record<string, GradientMapConfig>;
+  readonly visibilityOverrides: Record<string, boolean>;
+  readonly blendModeOverrides?: Record<string, BlendMode>;
+  readonly opacityOverrides?: Record<string, number>;
+  readonly clippingOverrides?: Record<string, boolean>;
+  readonly customLayers?: readonly CustomLayerSpec[];
+  readonly layerOrderOverride?: readonly string[] | null;
+  readonly layerPaintOps?: Record<string, readonly PaintOperation[]>;
+  readonly previewScale?: number;
+}
+
+interface IndexedOrigLeaf {
+  readonly id: string;
+  readonly layer: Layer;
+  readonly effectiveVisible: boolean;
+}
+
+function collectOrigLeafMap(
   children: readonly Layer[] | undefined,
   parentVisible: boolean,
   idPrefix: string,
-  gradientMaps: Record<string, GradientMapConfig>,
   visibilityOverrides: Record<string, boolean>,
-  releaseRawAfterComposite: boolean,
-) {
+  outList: IndexedOrigLeaf[],
+  outMap: Map<string, IndexedOrigLeaf>,
+): void {
   if (!children) return;
   for (let i = 0; i < children.length; i++) {
     const layer = children[i];
     const id = `${idPrefix}_${i}`;
     const isGroup = Array.isArray(layer.children);
-    const hasOverride = Object.prototype.hasOwnProperty.call(visibilityOverrides, id);
-    const hidden = hasOverride ? !visibilityOverrides[id] : Boolean(layer.hidden);
+    const hasOv = Object.prototype.hasOwnProperty.call(visibilityOverrides, id);
+    const hidden = hasOv ? !visibilityOverrides[id] : Boolean(layer.hidden);
     const effectiveVisible = parentVisible && !hidden;
 
     if (isGroup && layer.children) {
-      streamCompositeChildren(
-        compositor,
-        layer.children,
-        effectiveVisible,
+      collectOrigLeafMap(layer.children, effectiveVisible, id, visibilityOverrides, outList, outMap);
+      continue;
+    }
+    const entry: IndexedOrigLeaf = { id, layer, effectiveVisible };
+    outList.push(entry);
+    outMap.set(id, entry);
+  }
+}
+
+function buildEffectiveExportOrderBottomToTop(
+  origLeavesBottomToTop: readonly IndexedOrigLeaf[],
+  customLayers: readonly CustomLayerSpec[],
+  layerOrderOverride: readonly string[] | null | undefined,
+): string[] {
+  const validIds = new Set<string>();
+  const defaultTopToBottom: string[] = [];
+  for (let i = origLeavesBottomToTop.length - 1; i >= 0; i--) {
+    const id = origLeavesBottomToTop[i].id;
+    validIds.add(id);
+    defaultTopToBottom.push(id);
+  }
+  for (const c of customLayers) {
+    validIds.add(c.id);
+  }
+
+  let topToBottom: string[];
+  if (!layerOrderOverride) {
+    topToBottom = [...customLayers.map((c) => c.id), ...defaultTopToBottom];
+  } else {
+    const seen = new Set<string>();
+    topToBottom = [];
+    for (const id of layerOrderOverride) {
+      if (validIds.has(id) && !seen.has(id)) {
+        seen.add(id);
+        topToBottom.push(id);
+      }
+    }
+    for (const id of defaultTopToBottom) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        topToBottom.push(id);
+      }
+    }
+    for (const c of customLayers) {
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        topToBottom.push(c.id);
+      }
+    }
+  }
+  return topToBottom.reverse();
+}
+
+function hasAnyAllVisibleFillOp(
+  layerPaintOps: Record<string, readonly PaintOperation[]> | undefined,
+): boolean {
+  if (!layerPaintOps) return false;
+  for (const ops of Object.values(layerPaintOps)) {
+    for (const op of ops) {
+      if (op.kind === 'fill' && op.referenceMode === 'all-visible') return true;
+    }
+  }
+  return false;
+}
+
+function resolveLayerProps(
+  id: string,
+  base: {
+    readonly hidden: boolean;
+    readonly opacity: number;
+    readonly blendMode: BlendMode;
+    readonly clipping: boolean;
+  },
+  overrides: PsdExportLayerOverrides,
+): {
+  readonly visible: boolean;
+  readonly opacity: number;
+  readonly blendMode: BlendMode;
+  readonly clipping: boolean;
+} {
+  const visible = Object.prototype.hasOwnProperty.call(overrides.visibilityOverrides, id)
+    ? overrides.visibilityOverrides[id]
+    : !base.hidden;
+  const opacity = overrides.opacityOverrides?.[id] ?? base.opacity;
+  const blendMode = normalizeBlendMode(overrides.blendModeOverrides?.[id] ?? base.blendMode);
+  const clipping = overrides.clippingOverrides?.[id] ?? base.clipping;
+  return { visible, opacity, blendMode, clipping };
+}
+
+function buildReferenceCompositeForBucket(
+  psd: Psd,
+  origLeavesBottomToTop: readonly IndexedOrigLeaf[],
+  origById: Map<string, IndexedOrigLeaf>,
+  customById: Map<string, CustomLayerSpec>,
+  bottomToTopIds: readonly string[],
+  overrides: PsdExportLayerOverrides,
+): Uint8ClampedArray {
+  const compositor = new StreamingCpuCompositor(psd.width, psd.height, null);
+  const origFallbackIds = bottomToTopIds.length > 0
+    ? bottomToTopIds
+    : origLeavesBottomToTop.map((e) => e.id);
+
+  for (const id of origFallbackIds) {
+    const custom = customById.get(id);
+    if (custom) {
+      const props = resolveLayerProps(id, custom, overrides);
+      compositor.beginLayerSlot(props.clipping, props.visible, props.opacity);
+      continue;
+    }
+    const orig = origById.get(id);
+    if (!orig) continue;
+    const baseOpacity = typeof orig.layer.opacity === 'number' ? orig.layer.opacity : 1;
+    const baseBlend = normalizeBlendMode(orig.layer.blendMode);
+    const props = resolveLayerProps(
+      id,
+      {
+        hidden: !orig.effectiveVisible,
+        opacity: baseOpacity,
+        blendMode: baseBlend,
+        clipping: Boolean(orig.layer.clipping),
+      },
+      overrides,
+    );
+    if (!props.visible || props.opacity <= 0) {
+      compositor.beginLayerSlot(props.clipping, false, 0);
+      continue;
+    }
+    let decoded: PixelData | undefined;
+    try {
+      decoded = orig.layer.rawData ? getLayerImageData(orig.layer) : orig.layer.imageData;
+    } catch {
+      decoded = undefined;
+    }
+    if (decoded && decoded.width > 0 && decoded.height > 0) {
+      const pixels = normalizePixelDataToUint8(decoded);
+      applyLayerMaskIfPresent(orig.layer, pixels, decoded.width, decoded.height);
+      compositor.compositeLayer({
         id,
-        gradientMaps,
-        visibilityOverrides,
-        releaseRawAfterComposite,
-      );
+        visible: props.visible,
+        opacity: props.opacity,
+        blendMode: props.blendMode,
+        clipping: props.clipping,
+        left: orig.layer.left ?? 0,
+        top: orig.layer.top ?? 0,
+        width: decoded.width,
+        height: decoded.height,
+        pixels,
+        gradientMap: overrides.gradientMaps[id],
+      });
+    } else {
+      compositor.beginLayerSlot(props.clipping, props.visible, props.opacity);
+    }
+  }
+  return compositor.finish();
+}
+
+function streamCompositeEffectiveOrder(
+  psd: Psd,
+  compositor: StreamingCpuCompositor,
+  origLeavesBottomToTop: readonly IndexedOrigLeaf[],
+  origById: Map<string, IndexedOrigLeaf>,
+  customById: Map<string, CustomLayerSpec>,
+  bottomToTopIds: readonly string[],
+  overrides: PsdExportLayerOverrides,
+  releaseRawAfterComposite: boolean,
+  getRefComposite: () => Uint8ClampedArray | null,
+): void {
+  const expandScale =
+    overrides.previewScale && overrides.previewScale > 0
+      ? Math.max(1, 1 / overrides.previewScale)
+      : 1;
+  const order = bottomToTopIds.length > 0
+    ? bottomToTopIds
+    : origLeavesBottomToTop.map((e) => e.id);
+
+  for (const id of order) {
+    const paintOps = overrides.layerPaintOps?.[id] ?? [];
+    const custom = customById.get(id);
+    if (custom) {
+      const props = resolveLayerProps(id, custom, overrides);
+      if (!props.visible || props.opacity <= 0) {
+        compositor.beginLayerSlot(props.clipping, false, 0);
+        continue;
+      }
+      if (paintOps.length === 0) {
+        compositor.beginLayerSlot(props.clipping, props.visible, props.opacity);
+        continue;
+      }
+      const pixels = replayLayerPaintOps({
+        canvasWidth: psd.width,
+        canvasHeight: psd.height,
+        ops: paintOps,
+        expandScale,
+        getReferenceCompositeRgba: getRefComposite,
+      });
+      compositor.compositeLayer({
+        id,
+        visible: props.visible,
+        opacity: props.opacity,
+        blendMode: props.blendMode,
+        clipping: props.clipping,
+        left: 0,
+        top: 0,
+        width: psd.width,
+        height: psd.height,
+        pixels,
+        gradientMap: overrides.gradientMaps[id],
+      });
       continue;
     }
 
-    const opacity = typeof layer.opacity === 'number' ? layer.opacity : 1;
-    const clipping = Boolean(layer.clipping);
+    const orig = origById.get(id);
+    if (!orig) continue;
+    const layer = orig.layer;
+    const baseOpacity = typeof layer.opacity === 'number' ? layer.opacity : 1;
+    const props = resolveLayerProps(
+      id,
+      {
+        hidden: !orig.effectiveVisible,
+        opacity: baseOpacity,
+        blendMode: normalizeBlendMode(layer.blendMode),
+        clipping: Boolean(layer.clipping),
+      },
+      overrides,
+    );
 
-    if (!effectiveVisible || opacity <= 0) {
-      compositor.beginLayerSlot(clipping, false, 0);
+    if (!props.visible || props.opacity <= 0) {
+      compositor.beginLayerSlot(props.clipping, false, 0);
       if (releaseRawAfterComposite) {
         delete layer.rawData;
         delete layer.imageData;
@@ -548,24 +779,57 @@ function streamCompositeChildren(
       decoded = undefined;
     }
 
-    if (decoded && decoded.width > 0 && decoded.height > 0) {
+    if (paintOps.length > 0) {
+      const basePixels =
+        decoded && decoded.width > 0 && decoded.height > 0
+          ? normalizePixelDataToUint8(decoded)
+          : undefined;
+      if (basePixels && decoded) {
+        applyLayerMaskIfPresent(layer, basePixels, decoded.width, decoded.height);
+      }
+      const fullPixels = replayLayerPaintOps({
+        basePixels,
+        baseWidth: decoded?.width,
+        baseHeight: decoded?.height,
+        baseLeft: layer.left ?? 0,
+        baseTop: layer.top ?? 0,
+        canvasWidth: psd.width,
+        canvasHeight: psd.height,
+        ops: paintOps,
+        expandScale,
+        getReferenceCompositeRgba: getRefComposite,
+      });
+      compositor.compositeLayer({
+        id,
+        visible: props.visible,
+        opacity: props.opacity,
+        blendMode: props.blendMode,
+        clipping: props.clipping,
+        left: 0,
+        top: 0,
+        width: psd.width,
+        height: psd.height,
+        pixels: fullPixels,
+        gradientMap: overrides.gradientMaps[id],
+      });
+    } else if (decoded && decoded.width > 0 && decoded.height > 0) {
       const pixels = normalizePixelDataToUint8(decoded);
       applyLayerMaskIfPresent(layer, pixels, decoded.width, decoded.height);
       compositor.compositeLayer({
         id,
-        visible: effectiveVisible,
-        opacity,
-        blendMode: layer.blendMode ?? 'normal',
-        clipping,
+        visible: props.visible,
+        opacity: props.opacity,
+        blendMode: props.blendMode,
+        clipping: props.clipping,
         left: layer.left ?? 0,
         top: layer.top ?? 0,
         width: decoded.width,
         height: decoded.height,
         pixels,
-        gradientMap: gradientMaps[id],
+        gradientMap: overrides.gradientMaps[id],
       });
     } else {
-      compositor.beginLayerSlot(clipping, effectiveVisible, opacity);
+      compositor.beginLayerSlot(props.clipping, props.visible, props.opacity);
     }
 
     if (releaseRawAfterComposite) {
@@ -577,17 +841,16 @@ function streamCompositeChildren(
 
 /**
  * Zero-recode streaming PSD exporter:
- * - Parses with `useRawData: true` so untouched layers pass their original compressed channel bytes straight through!
- * - Decodes & bakes ONLY layers with active Gradient Maps one by one.
- * - For hidden original backups, preserves zero-copy `rawData` (0 extra uncompressed RAM!).
- * - Preserves PSB (Large Document Format) if the source file was PSB.
+ * - Preserves zero-copy compressed `rawData` on untouched layers (even after drag reordering!).
+ * - Writes all 26 Procreate blend modes, opacity, clipping mask, visibility, newly created layers,
+ *   drag-reordered Z-order, full-res brush/eraser/bucket edits, and baked Gradient Maps into PSD/PSB.
  */
-export function exportBakedPsdBufferCore(params: {
-  readonly rawBuffer: ArrayBuffer;
-  readonly gradientMaps: Record<string, GradientMapConfig>;
-  readonly visibilityOverrides: Record<string, boolean>;
-  readonly keepOriginalBackup: boolean;
-}): ArrayBuffer {
+export function exportBakedPsdBufferCore(
+  params: PsdExportLayerOverrides & {
+    readonly rawBuffer: ArrayBuffer;
+    readonly keepOriginalBackup: boolean;
+  },
+): ArrayBuffer {
   ensureAgPsdCanvasInitialized();
   const isPsb =
     params.rawBuffer.byteLength >= 6 && new DataView(params.rawBuffer).getUint16(4, false) === 2;
@@ -600,27 +863,65 @@ export function exportBakedPsdBufferCore(params: {
     totalMemoryLimit: undefined,
   });
 
-  // Normalize non-8-bit or non-RGB source documents to 8-bit RGB when writing baked 8-bit layers
+  const customLayers = params.customLayers ?? [];
+  const customById = new Map<string, CustomLayerSpec>(customLayers.map((c) => [c.id, c]));
+  const origLeavesBottomToTop: IndexedOrigLeaf[] = [];
+  const origById = new Map<string, IndexedOrigLeaf>();
+  collectOrigLeafMap(psd.children, true, 'L', params.visibilityOverrides, origLeavesBottomToTop, origById);
+
+  const hasStructuralChanges =
+    Boolean(params.layerOrderOverride) || customLayers.length > 0;
+  const effectiveBottomToTop = buildEffectiveExportOrderBottomToTop(
+    origLeavesBottomToTop,
+    customLayers,
+    params.layerOrderOverride,
+  );
+  const expandScale =
+    params.previewScale && params.previewScale > 0
+      ? Math.max(1, 1 / params.previewScale)
+      : 1;
+
   const hasAnyActiveMap = Object.values(params.gradientMaps).some(
     (gm) => gm.enabled && gm.strength > 0,
   );
-  if (hasAnyActiveMap && (psd.bitsPerChannel !== 8 || psd.colorMode !== 3)) {
+  const hasAnyPaint =
+    Boolean(params.layerPaintOps) &&
+    Object.values(params.layerPaintOps ?? {}).some((ops) => ops.length > 0);
+  if ((hasAnyActiveMap || hasAnyPaint || customLayers.length > 0) && (psd.bitsPerChannel !== 8 || psd.colorMode !== 3)) {
     psd.bitsPerChannel = 8;
     psd.colorMode = 3;
   }
 
-  // Only generate a full-res PSD merged composite image if canvas pixel count is safe for iPad RAM (<= 16M px)
+  let cachedRefComposite: Uint8ClampedArray | null = null;
+  const getRefComposite = (): Uint8ClampedArray | null => {
+    if (!hasAnyAllVisibleFillOp(params.layerPaintOps)) return null;
+    if (!cachedRefComposite) {
+      cachedRefComposite = buildReferenceCompositeForBucket(
+        psd,
+        origLeavesBottomToTop,
+        origById,
+        customById,
+        effectiveBottomToTop,
+        params,
+      );
+    }
+    return cachedRefComposite;
+  };
+
+  // Generate full-res PSD merged composite image when pixel count is safe for iPad RAM (<= 16M px)
   const totalCanvasPixels = psd.width * psd.height;
   if (totalCanvasPixels <= 16_000_000) {
     const compositor = new StreamingCpuCompositor(psd.width, psd.height, null);
-    streamCompositeChildren(
+    streamCompositeEffectiveOrder(
+      psd,
       compositor,
-      psd.children,
-      true,
-      'L',
-      params.gradientMaps,
-      params.visibilityOverrides,
-      false, // keep rawData intact for pass-through PSD writing below
+      origLeavesBottomToTop,
+      origById,
+      customById,
+      effectiveBottomToTop,
+      params,
+      false,
+      getRefComposite,
     );
     psd.imageData = {
       width: psd.width,
@@ -629,81 +930,179 @@ export function exportBakedPsdBufferCore(params: {
     };
   }
 
-  const bakeChildren = (children: Layer[] | undefined, idPrefix: string): Layer[] | undefined => {
-    if (!children) return children;
-    const next: Layer[] = [];
+  const bakeOrigLayer = (layer: Layer, id: string, outList: Layer[]): void => {
+    if (Object.prototype.hasOwnProperty.call(params.visibilityOverrides, id)) {
+      layer.hidden = !params.visibilityOverrides[id];
+    }
+    if (params.blendModeOverrides && Object.prototype.hasOwnProperty.call(params.blendModeOverrides, id)) {
+      layer.blendMode = normalizeBlendMode(params.blendModeOverrides[id]);
+    }
+    if (params.opacityOverrides && Object.prototype.hasOwnProperty.call(params.opacityOverrides, id)) {
+      layer.opacity = params.opacityOverrides[id];
+    }
+    if (params.clippingOverrides && Object.prototype.hasOwnProperty.call(params.clippingOverrides, id)) {
+      layer.clipping = params.clippingOverrides[id];
+    }
 
-    for (let i = 0; i < children.length; i++) {
-      const layer = children[i];
-      const id = `${idPrefix}_${i}`;
-      const isGroup = Array.isArray(layer.children);
+    const paintOps = params.layerPaintOps?.[id] ?? [];
+    const gm = params.gradientMaps[id];
+    const hasMap = Boolean(gm && gm.enabled && gm.strength > 0);
+    const hasPaint = paintOps.length > 0;
 
-      if (Object.prototype.hasOwnProperty.call(params.visibilityOverrides, id)) {
-        layer.hidden = !params.visibilityOverrides[id];
+    if (hasMap || hasPaint) {
+      let decoded: PixelData | undefined;
+      try {
+        decoded = layer.rawData ? getLayerImageData(layer) : layer.imageData;
+      } catch {
+        decoded = undefined;
       }
 
-      if (isGroup && layer.children) {
-        layer.children = bakeChildren(layer.children, id);
-        next.push(layer);
+      const origRgba =
+        decoded && decoded.width > 0 && decoded.height > 0
+          ? normalizePixelDataToUint8(decoded)
+          : undefined;
+
+      if (params.keepOriginalBackup && origRgba && decoded) {
+        const backupCopy: Layer = layer.rawData
+          ? {
+              ...layer,
+              name: `${layer.name ?? '图层'} (原色备份)`,
+              hidden: true,
+              rawData: layer.rawData,
+            }
+          : {
+              ...layer,
+              name: `${layer.name ?? '图层'} (原色备份)`,
+              hidden: true,
+              imageData: {
+                width: decoded.width,
+                height: decoded.height,
+                data: new Uint8ClampedArray(origRgba),
+              },
+            };
+        outList.push(backupCopy);
+      }
+
+      if (hasPaint) {
+        if (origRgba && decoded) {
+          applyLayerMaskIfPresent(layer, origRgba, decoded.width, decoded.height);
+        }
+        const painted = replayLayerPaintOps({
+          basePixels: origRgba,
+          baseWidth: decoded?.width,
+          baseHeight: decoded?.height,
+          baseLeft: layer.left ?? 0,
+          baseTop: layer.top ?? 0,
+          canvasWidth: psd.width,
+          canvasHeight: psd.height,
+          ops: paintOps,
+          expandScale,
+          getReferenceCompositeRgba: getRefComposite,
+        });
+        const finalRgba = hasMap && gm ? applyGradientMapToPixels(painted, gm) : painted;
+        delete layer.rawData;
+        delete layer.mask;
+        layer.left = 0;
+        layer.top = 0;
+        layer.right = psd.width;
+        layer.bottom = psd.height;
+        layer.imageData = {
+          width: psd.width,
+          height: psd.height,
+          data: finalRgba,
+        };
+      } else if (hasMap && gm && origRgba && decoded) {
+        if (layer.mask && layer.rawData && !layer.mask.imageData) {
+          try {
+            const maskData = getLayerMaskImageData(layer);
+            if (maskData) {
+              layer.mask = { ...layer.mask, imageData: maskData };
+            }
+          } catch {
+            // Ignore unreadable mask gracefully
+          }
+        }
+        delete layer.rawData;
+        layer.imageData = {
+          width: decoded.width,
+          height: decoded.height,
+          data: applyGradientMapToPixels(origRgba, gm),
+        };
+      }
+    }
+
+    outList.push(layer);
+  };
+
+  if (!hasStructuralChanges) {
+    const bakeChildren = (children: Layer[] | undefined, idPrefix: string): Layer[] | undefined => {
+      if (!children) return children;
+      const next: Layer[] = [];
+      for (let i = 0; i < children.length; i++) {
+        const layer = children[i];
+        const id = `${idPrefix}_${i}`;
+        const isGroup = Array.isArray(layer.children);
+        if (Object.prototype.hasOwnProperty.call(params.visibilityOverrides, id)) {
+          layer.hidden = !params.visibilityOverrides[id];
+        }
+        if (isGroup && layer.children) {
+          layer.children = bakeChildren(layer.children, id);
+          next.push(layer);
+          continue;
+        }
+        bakeOrigLayer(layer, id, next);
+      }
+      return next;
+    };
+    psd.children = bakeChildren(psd.children, 'L');
+  } else {
+    const nextFlat: Layer[] = [];
+    for (const id of effectiveBottomToTop) {
+      const custom = customById.get(id);
+      if (custom) {
+        const props = resolveLayerProps(id, custom, params);
+        const paintOps = params.layerPaintOps?.[id] ?? [];
+        const gm = params.gradientMaps[id];
+        const rawPainted = replayLayerPaintOps({
+          canvasWidth: psd.width,
+          canvasHeight: psd.height,
+          ops: paintOps,
+          expandScale,
+          getReferenceCompositeRgba: getRefComposite,
+        });
+        const finalRgba =
+          gm && gm.enabled && gm.strength > 0
+            ? applyGradientMapToPixels(rawPainted, gm)
+            : rawPainted;
+        nextFlat.push({
+          name: custom.name,
+          hidden: !props.visible,
+          opacity: props.opacity,
+          blendMode: props.blendMode,
+          clipping: props.clipping,
+          left: 0,
+          top: 0,
+          right: psd.width,
+          bottom: psd.height,
+          imageData: {
+            width: psd.width,
+            height: psd.height,
+            data: finalRgba,
+          },
+        });
         continue;
       }
 
-      const gm = params.gradientMaps[id];
-      if (gm && gm.enabled && gm.strength > 0) {
-        const decoded = layer.rawData ? getLayerImageData(layer) : layer.imageData;
-        if (decoded && decoded.width > 0 && decoded.height > 0) {
-          const origRgba = normalizePixelDataToUint8(decoded);
-          const bakedRgba = applyGradientMapToPixels(origRgba, gm);
-
-          if (params.keepOriginalBackup) {
-            const backupCopy: Layer = layer.rawData
-              ? {
-                  ...layer,
-                  name: `${layer.name ?? '图层'} (原色备份)`,
-                  hidden: true,
-                  rawData: layer.rawData,
-                }
-              : {
-                  ...layer,
-                  name: `${layer.name ?? '图层'} (原色备份)`,
-                  hidden: true,
-                  imageData: {
-                    width: decoded.width,
-                    height: decoded.height,
-                    data: new Uint8ClampedArray(origRgba),
-                  },
-                };
-            next.push(backupCopy);
-          }
-
-          // Preserve layer mask pixels if layer had a mask before dropping rawData
-          if (layer.mask && layer.rawData && !layer.mask.imageData) {
-            try {
-              const maskData = getLayerMaskImageData(layer);
-              if (maskData) {
-                layer.mask = { ...layer.mask, imageData: maskData };
-              }
-            } catch {
-              // Ignore unreadable mask gracefully
-            }
-          }
-
-          delete layer.rawData;
-          layer.imageData = {
-            width: decoded.width,
-            height: decoded.height,
-            data: bakedRgba,
-          };
-        }
+      const orig = origById.get(id);
+      if (!orig) continue;
+      // Preserve ancestor group hidden state when flattened
+      if (!Object.prototype.hasOwnProperty.call(params.visibilityOverrides, id)) {
+        orig.layer.hidden = !orig.effectiveVisible;
       }
-
-      next.push(layer);
+      bakeOrigLayer(orig.layer, id, nextFlat);
     }
-
-    return next;
-  };
-
-  psd.children = bakeChildren(psd.children, 'L');
+    psd.children = nextFlat;
+  }
 
   const written = writePsdUint8Array(psd, {
     trimImageData: false,
@@ -718,14 +1117,14 @@ export function exportBakedPsdBufferCore(params: {
 /**
  * Streaming full-resolution PNG compositor:
  * Uses `useRawData: true` and decodes + composites strictly ONE layer at a time,
- * keeping peak RAM minimal even for 200MB+ 60-layer PSDs on iPad!
+ * supporting all 26 Procreate blend modes, custom/reordered layers, and full-res paint replay!
  */
-export function exportFullResPngRgbaCore(params: {
-  readonly rawBuffer: ArrayBuffer;
-  readonly gradientMaps: Record<string, GradientMapConfig>;
-  readonly visibilityOverrides: Record<string, boolean>;
-  readonly backgroundColor: string | null;
-}): {
+export function exportFullResPngRgbaCore(
+  params: PsdExportLayerOverrides & {
+    readonly rawBuffer: ArrayBuffer;
+    readonly backgroundColor: string | null;
+  },
+): {
   readonly width: number;
   readonly height: number;
   readonly rgbaBuffer: ArrayBuffer;
@@ -741,15 +1140,45 @@ export function exportFullResPngRgbaCore(params: {
     totalMemoryLimit: undefined,
   });
 
+  const customLayers = params.customLayers ?? [];
+  const customById = new Map<string, CustomLayerSpec>(customLayers.map((c) => [c.id, c]));
+  const origLeavesBottomToTop: IndexedOrigLeaf[] = [];
+  const origById = new Map<string, IndexedOrigLeaf>();
+  collectOrigLeafMap(psd.children, true, 'L', params.visibilityOverrides, origLeavesBottomToTop, origById);
+
+  const effectiveBottomToTop = buildEffectiveExportOrderBottomToTop(
+    origLeavesBottomToTop,
+    customLayers,
+    params.layerOrderOverride,
+  );
+
+  let cachedRefComposite: Uint8ClampedArray | null = null;
+  const getRefComposite = (): Uint8ClampedArray | null => {
+    if (!hasAnyAllVisibleFillOp(params.layerPaintOps)) return null;
+    if (!cachedRefComposite) {
+      cachedRefComposite = buildReferenceCompositeForBucket(
+        psd,
+        origLeavesBottomToTop,
+        origById,
+        customById,
+        effectiveBottomToTop,
+        params,
+      );
+    }
+    return cachedRefComposite;
+  };
+
   const compositor = new StreamingCpuCompositor(psd.width, psd.height, params.backgroundColor);
-  streamCompositeChildren(
+  streamCompositeEffectiveOrder(
+    psd,
     compositor,
-    psd.children,
-    true,
-    'L',
-    params.gradientMaps,
-    params.visibilityOverrides,
-    true,
+    origLeavesBottomToTop,
+    origById,
+    customById,
+    effectiveBottomToTop,
+    params,
+    !hasAnyAllVisibleFillOp(params.layerPaintOps),
+    getRefComposite,
   );
   const compositeRgba = compositor.finish();
   const rgbaBuffer = new ArrayBuffer(compositeRgba.byteLength);

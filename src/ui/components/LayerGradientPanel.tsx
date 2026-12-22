@@ -1,18 +1,45 @@
 import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  TouchSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import type { BlendMode } from 'ag-psd';
+import {
   ArrowLeftRight,
   CornerDownRight,
+  Eraser,
   Eye,
   EyeOff,
   Folder,
+  GripVertical,
   Layers,
   Loader2,
+  Paintbrush,
   Pipette,
   Plus,
   RotateCcw,
   ScanEye,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   createStopId,
   gradientConfigToCss,
@@ -20,7 +47,14 @@ import {
   synthesizeGradientMapFromColors,
 } from '../../core/color/gradient.ts';
 import { clamp01 } from '../../core/color/oklab.ts';
+import {
+  getProcreateBlendModeLabel,
+  normalizeBlendMode,
+  PROCREATE_BLEND_GROUPS,
+  PROCREATE_BLEND_MODES,
+} from '../../core/psd/blendModes.ts';
 import { formatLayerPurposeLabel } from '../../core/psd/layerSemantics.ts';
+import type { EffectiveLayerNode } from '../../core/psd/layerStack.ts';
 import {
   CATEGORY_METADATA,
   type ColorPart,
@@ -38,10 +72,10 @@ import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
 
 interface LayerGradientPanelProps {
   readonly doc: PsdDocumentModel | null;
+  readonly effectiveLayers: readonly EffectiveLayerNode[];
   readonly parts: readonly ColorPart[];
   readonly selectedLayerId: string | null;
   readonly gradientMaps: Record<string, GradientMapConfig>;
-  readonly visibilityOverrides: Record<string, boolean>;
   readonly layerTags: Record<string, LayerSemanticTag>;
   readonly isIdentifyingLayers: boolean;
   readonly activeStopId: string | null;
@@ -54,6 +88,14 @@ interface LayerGradientPanelProps {
   readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
   readonly onSelectLayer: (layerId: string) => void;
   readonly onToggleLayerVisibility: (layerId: string, nextVisible: boolean) => void;
+  readonly onCreateLayer: () => void;
+  readonly onDeleteCustomLayer: (layerId: string) => void;
+  readonly onRenameCustomLayer: (layerId: string, name: string) => void;
+  readonly onReorderLayers: (activeId: string, overId: string) => void;
+  readonly onUpdateLayerBlendMode: (layerId: string, mode: BlendMode) => void;
+  readonly onUpdateLayerOpacity: (layerId: string, opacity: number, options?: EditOptions) => void;
+  readonly onToggleLayerClipping: (layerId: string, clipping: boolean) => void;
+  readonly onClearLayerPaint: (layerId: string) => void;
   readonly onUpdateGradientMap: (
     layerId: string,
     next: GradientMapConfig | null,
@@ -116,12 +158,182 @@ function getTagPillDisplay(tag: LayerSemanticTag | undefined): {
   };
 }
 
+interface SortableLayerRowProps {
+  readonly layer: EffectiveLayerNode;
+  readonly isSelected: boolean;
+  readonly gm: GradientMapConfig | undefined;
+  readonly tag: LayerSemanticTag | undefined;
+  readonly isEditingTag: boolean;
+  readonly rampDirection: GradientRampDirection;
+  readonly onSelect: () => void;
+  readonly onToggleVisibility: () => void;
+  readonly onToggleTagEditor: () => void;
+  readonly onSaveTag: (next: LayerSemanticTag) => void;
+  readonly onClearTag: () => void;
+  readonly onCancelTag: () => void;
+}
+
+function SortableLayerRow({
+  layer,
+  isSelected,
+  gm,
+  tag,
+  isEditingTag,
+  rampDirection,
+  onSelect,
+  onToggleVisibility,
+  onToggleTagEditor,
+  onSaveTag,
+  onClearTag,
+  onCancelTag,
+}: SortableLayerRowProps) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: layer.id, disabled: layer.isGroup });
+
+  const style: CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    zIndex: isDragging ? 20 : undefined,
+    position: isDragging ? 'relative' : undefined,
+  };
+
+  const ownVisible = !layer.hidden;
+  const pill = !layer.isGroup && layer.hasPixels ? getTagPillDisplay(tag) : null;
+  const blendLabel =
+    !layer.isGroup && normalizeBlendMode(layer.blendMode) !== 'normal'
+      ? getProcreateBlendModeLabel(layer.blendMode)
+      : null;
+
+  return (
+    <div ref={setNodeRef} style={style}>
+      <div
+        className={`layer-row ${isSelected ? 'selected' : ''} ${!ownVisible ? 'hidden-layer' : ''} ${isDragging ? 'dragging-layer' : ''}`}
+        style={{ paddingLeft: 6 + layer.depth * 14 }}
+        onClick={() => {
+          if (!layer.isGroup) onSelect();
+        }}
+        data-layer-id={layer.id}
+      >
+        {!layer.isGroup ? (
+          <button
+            type="button"
+            className="layer-drag-handle"
+            aria-label={`拖动调整「${layer.name}」顺序`}
+            title="拖动调整图层上下顺序（支持触控长按拖拽）"
+            onClick={(e) => e.stopPropagation()}
+            {...attributes}
+            {...listeners}
+          >
+            <GripVertical size={12} />
+          </button>
+        ) : (
+          <span style={{ width: 14, flexShrink: 0 }} />
+        )}
+
+        <button
+          type="button"
+          className="layer-vis-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleVisibility();
+          }}
+          title={ownVisible ? '隐藏图层' : '显示图层'}
+        >
+          {ownVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+        </button>
+
+        {layer.clipping && (
+          <CornerDownRight
+            size={12}
+            style={{ color: 'var(--accent)', flexShrink: 0 }}
+            aria-label="剪贴蒙版"
+          />
+        )}
+
+        {layer.isGroup ? (
+          <Folder size={13} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
+        ) : layer.isCustom ? (
+          <span
+            className="layer-swatch-mini custom-layer-swatch"
+            title="新建可绘制图层"
+          >
+            <Paintbrush size={9} />
+          </span>
+        ) : (
+          <span
+            className="layer-swatch-mini"
+            style={{ backgroundColor: layer.dominantHex ?? '#55555b' }}
+          />
+        )}
+
+        <span
+          className={`layer-name ${layer.isGroup ? 'layer-group-name' : ''}`}
+          title={layer.path !== layer.name ? layer.path : layer.name}
+        >
+          {layer.name}
+        </span>
+
+        {layer.hasPaintOps && !layer.isGroup && (
+          <span className="layer-paint-dot" title="该图层包含笔刷/橡皮/油漆桶绘制内容" />
+        )}
+
+        {pill && (
+          <button
+            type="button"
+            className={pill.className}
+            title={pill.title}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleTagEditor();
+            }}
+          >
+            {pill.text}
+          </button>
+        )}
+
+        {blendLabel && <span className="layer-badge">{blendLabel}</span>}
+
+        {!layer.isGroup && layer.opacity < 0.995 && (
+          <span className="layer-badge">{Math.round(layer.opacity * 100)}%</span>
+        )}
+
+        {gm && gm.enabled && gm.strength > 0 && (
+          <span
+            className="layer-grad-bar-mini"
+            style={{
+              background: gradientConfigToCss(gm.stops, gm.interpolation, rampDirection),
+            }}
+            title="已启用渐变映射"
+          />
+        )}
+      </div>
+
+      {isEditingTag && (
+        <LayerPurposeEditor
+          key={layer.id}
+          layer={layer}
+          existingTag={tag}
+          onSave={onSaveTag}
+          onClear={onClearTag}
+          onCancel={onCancelTag}
+        />
+      )}
+    </div>
+  );
+}
+
 export function LayerGradientPanel({
   doc,
+  effectiveLayers,
   parts,
   selectedLayerId,
   gradientMaps,
-  visibilityOverrides,
   layerTags,
   isIdentifyingLayers,
   activeStopId,
@@ -134,6 +346,14 @@ export function LayerGradientPanel({
   onUpdateLayerTag,
   onSelectLayer,
   onToggleLayerVisibility,
+  onCreateLayer,
+  onDeleteCustomLayer,
+  onRenameCustomLayer,
+  onReorderLayers,
+  onUpdateLayerBlendMode,
+  onUpdateLayerOpacity,
+  onToggleLayerClipping,
+  onClearLayerPaint,
   onUpdateGradientMap,
   onBeginHistoryTransaction,
   onCommitHistoryTransaction,
@@ -145,12 +365,19 @@ export function LayerGradientPanel({
   const [editingTagLayerId, setEditingTagLayerId] = useState<string | null>(null);
   const isLightLeft = rampDirection === 'light-left';
 
-  const selectedLayer = doc?.layers.find((l) => l.id === selectedLayerId) ?? null;
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 160, tolerance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const selectedLayer = effectiveLayers.find((l) => l.id === selectedLayerId) ?? null;
   const activeConfig =
     selectedLayer && !selectedLayer.isGroup ? gradientMaps[selectedLayer.id] ?? null : null;
 
-  const paintableLayers = doc ? doc.layers.filter((l) => !l.isGroup && l.hasPixels) : [];
-  const untaggedCount = paintableLayers.filter((l) => !layerTags[l.id]).length;
+  const paintableLayers = effectiveLayers.filter((l) => !l.isGroup && l.hasPixels);
+  const sortableLeafIds = effectiveLayers.filter((l) => !l.isGroup).map((l) => l.id);
+  const untaggedCount = paintableLayers.filter((l) => !l.isCustom && !layerTags[l.id]).length;
 
   const sortedStops = activeConfig ? sortStops(activeConfig.stops) : [];
   const activeStop =
@@ -173,6 +400,12 @@ export function LayerGradientPanel({
     }
     onSelectLayer(layerId);
     setEditingTagLayerId(layerId);
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    onReorderLayers(String(active.id), String(over.id));
   };
 
   const updateCurrentMap = (
@@ -273,145 +506,193 @@ export function LayerGradientPanel({
       <div className="pane-section-header">
         <div className="pane-title">
           <Layers size={13} />
-          <span>PSD 图层结构</span>
+          <span>图层</span>
           <span className="pane-meta">
-            {doc ? `${doc.renderOrderIds.length} 层` : '未导入'}
+            {doc ? `${sortableLeafIds.length} 层` : '未导入'}
           </span>
         </div>
-        {doc && paintableLayers.length > 0 && (
-          <button
-            id="btn-identify-layers"
-            type="button"
-            className={`btn btn-sm ${untaggedCount > 0 ? 'btn-accent' : 'btn-surface'}`}
-            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-            disabled={isIdentifyingLayers}
-            onClick={() => onIdentifyLayersWithAi(untaggedCount === 0)}
-            title={
-              untaggedCount > 0
-                ? `用 1 张拼图低成本 AI 识别 ${untaggedCount} 个未打标图层（识别后写入模板缓存，下次 0 Token）`
-                : '用 AI 拼图重新校验全部像素图层的部位语义'
-            }
-          >
-            {isIdentifyingLayers ? (
-              <Loader2 size={12} className="spin" />
-            ) : (
-              <ScanEye size={12} />
+        {doc && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              id="btn-create-layer"
+              type="button"
+              className="btn btn-sm btn-surface"
+              style={{ height: 24, padding: '0 7px', fontSize: 11 }}
+              onClick={onCreateLayer}
+              title="在当前选中图层上方新建空白图层（可用于笔刷、橡皮擦、参考线稿油漆桶填色）"
+            >
+              <Plus size={12} />
+              <span>新建</span>
+            </button>
+            {paintableLayers.length > 0 && (
+              <button
+                id="btn-identify-layers"
+                type="button"
+                className={`btn btn-sm ${untaggedCount > 0 ? 'btn-accent' : 'btn-surface'}`}
+                style={{ height: 24, padding: '0 7px', fontSize: 11 }}
+                disabled={isIdentifyingLayers}
+                onClick={() => onIdentifyLayersWithAi(untaggedCount === 0)}
+                title={
+                  untaggedCount > 0
+                    ? `用 1 张拼图低成本 AI 识别 ${untaggedCount} 个未打标图层（识别后写入模板缓存，下次 0 Token）`
+                    : '用 AI 拼图重新校验全部像素图层的部位语义'
+                }
+              >
+                {isIdentifyingLayers ? (
+                  <Loader2 size={12} className="spin" />
+                ) : (
+                  <ScanEye size={12} />
+                )}
+                <span>
+                  {isIdentifyingLayers
+                    ? '识图中…'
+                    : untaggedCount > 0
+                      ? `AI识层(${untaggedCount})`
+                      : 'AI识层'}
+                </span>
+              </button>
             )}
-            <span>
-              {isIdentifyingLayers
-                ? '识图中…'
-                : untaggedCount > 0
-                  ? `AI 识图层 (${untaggedCount})`
-                  : 'AI 识图层'}
-            </span>
-          </button>
+          </div>
         )}
       </div>
 
-      {/* Hierarchical PSD Layer Tree */}
+      {/* Draggable Procreate-Style Layer Stack */}
       <div className="layer-tree-scroll">
         {!doc ? (
           <div className="callout" style={{ margin: 6, textAlign: 'center' }}>
-            导入 PSD 后将在此显示完整分组、剪贴蒙版与语义标签；支持 <code>头发-前</code> / <code>头发——后</code> / <code>配饰-1</code> 零 Token 模糊命名识别。
+            导入 PSD 后可新建图层、拖动排序、切换 26 种 Procreate 混合模式，并使用笔刷 / 橡皮擦 / 油漆桶与渐变映射。
           </div>
         ) : (
-          doc.layers.map((layer) => {
-            const hasOv = Object.prototype.hasOwnProperty.call(visibilityOverrides, layer.id);
-            const ownVisible = hasOv ? visibilityOverrides[layer.id] : !layer.hidden;
-            const gm = gradientMaps[layer.id];
-            const isSel = layer.id === selectedLayerId;
-            const tag = layerTags[layer.id];
-            const pill = !layer.isGroup && layer.hasPixels ? getTagPillDisplay(tag) : null;
-            const isEditingTag = editingTagLayerId === layer.id;
-
-            return (
-              <div key={layer.id}>
-                <div
-                  className={`layer-row ${isSel ? 'selected' : ''} ${!ownVisible ? 'hidden-layer' : ''}`}
-                  style={{ paddingLeft: 8 + layer.depth * 14 }}
-                  onClick={() => {
-                    if (!layer.isGroup) onSelectLayer(layer.id);
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={handleDragEnd}
+          >
+            <SortableContext items={sortableLeafIds} strategy={verticalListSortingStrategy}>
+              {effectiveLayers.map((layer) => (
+                <SortableLayerRow
+                  key={layer.id}
+                  layer={layer}
+                  isSelected={layer.id === selectedLayerId}
+                  gm={gradientMaps[layer.id]}
+                  tag={layerTags[layer.id]}
+                  isEditingTag={editingTagLayerId === layer.id}
+                  rampDirection={rampDirection}
+                  onSelect={() => onSelectLayer(layer.id)}
+                  onToggleVisibility={() => onToggleLayerVisibility(layer.id, layer.hidden)}
+                  onToggleTagEditor={() => toggleTagEditor(layer.id)}
+                  onSaveTag={(nextTag) => {
+                    onUpdateLayerTag(layer.id, nextTag);
+                    setEditingTagLayerId(null);
                   }}
-                >
-                  <button
-                    type="button"
-                    className="layer-vis-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleLayerVisibility(layer.id, !ownVisible);
-                    }}
-                    title={ownVisible ? '隐藏图层' : '显示图层'}
-                  >
-                    {ownVisible ? <Eye size={13} /> : <EyeOff size={13} />}
-                  </button>
-
-                  {layer.clipping && (
-                    <CornerDownRight size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                  )}
-
-                  {layer.isGroup ? (
-                    <Folder size={13} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
-                  ) : (
-                    <span
-                      className="layer-swatch-mini"
-                      style={{ backgroundColor: layer.dominantHex ?? '#55555b' }}
-                    />
-                  )}
-
-                  <span className={`layer-name ${layer.isGroup ? 'layer-group-name' : ''}`}>
-                    {layer.name}
-                  </span>
-
-                  {pill && (
-                    <button
-                      type="button"
-                      className={pill.className}
-                      title={pill.title}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleTagEditor(layer.id);
-                      }}
-                    >
-                      {pill.text}
-                    </button>
-                  )}
-
-                  {layer.blendMode !== 'normal' && !layer.isGroup && (
-                    <span className="layer-badge">{layer.blendMode}</span>
-                  )}
-
-                  {gm && gm.enabled && gm.strength > 0 && (
-                    <span
-                      className="layer-grad-bar-mini"
-                      style={{
-                        background: gradientConfigToCss(gm.stops, gm.interpolation, rampDirection),
-                      }}
-                      title="已启用渐变映射"
-                    />
-                  )}
-                </div>
-
-                {isEditingTag && (
-                  <LayerPurposeEditor
-                    key={layer.id}
-                    layer={layer}
-                    existingTag={tag}
-                    onSave={(nextTag) => {
-                      onUpdateLayerTag(layer.id, nextTag);
-                      setEditingTagLayerId(null);
-                    }}
-                    onClear={() => {
-                      onUpdateLayerTag(layer.id, null);
-                      setEditingTagLayerId(null);
-                    }}
-                    onCancel={() => setEditingTagLayerId(null)}
-                  />
-                )}
-              </div>
-            );
-          })
+                  onClearTag={() => {
+                    onUpdateLayerTag(layer.id, null);
+                    setEditingTagLayerId(null);
+                  }}
+                  onCancelTag={() => setEditingTagLayerId(null)}
+                />
+              ))}
+            </SortableContext>
+          </DndContext>
         )}
       </div>
+
+      {/* Selected Layer Procreate Properties Strip (26 Blend Modes + Opacity + Clipping + Custom Actions) */}
+      {doc && selectedLayer && !selectedLayer.isGroup && (
+        <div className="layer-props-strip" aria-label="选中图层混合模式与属性">
+          <div className="layer-props-row">
+            <select
+              id="select-layer-blend-mode"
+              className="layer-bind-select"
+              style={{ flex: 1, minWidth: 110 }}
+              aria-label="图层混合模式"
+              title="切换 Procreate 图层混合模式（支持全部 26 种）"
+              value={normalizeBlendMode(selectedLayer.blendMode)}
+              onChange={(e) => onUpdateLayerBlendMode(selectedLayer.id, e.target.value as BlendMode)}
+            >
+              {PROCREATE_BLEND_GROUPS.map((group) => (
+                <optgroup key={group} label={group}>
+                  {PROCREATE_BLEND_MODES.filter((m) => m.group === group).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+
+            <button
+              id="btn-toggle-layer-clipping"
+              type="button"
+              className={`btn btn-sm ${selectedLayer.clipping ? 'btn-accent' : 'btn-surface'}`}
+              style={{ height: 28, padding: '0 7px', fontSize: 11 }}
+              onClick={() => onToggleLayerClipping(selectedLayer.id, !selectedLayer.clipping)}
+              title="切换剪贴蒙版（仅在下方图层不透明像素范围内显示）"
+            >
+              <CornerDownRight size={12} />
+              <span>剪贴</span>
+            </button>
+
+            {selectedLayer.hasPaintOps && (
+              <button
+                id="btn-clear-layer-paint"
+                type="button"
+                className="btn btn-icon-sm btn-ghost"
+                onClick={() => onClearLayerPaint(selectedLayer.id)}
+                title="清空该图层上的笔刷/橡皮/油漆桶绘制内容（可撤回）"
+              >
+                <Eraser size={13} />
+              </button>
+            )}
+
+            {selectedLayer.isCustom && (
+              <button
+                id="btn-delete-custom-layer"
+                type="button"
+                className="btn btn-icon-sm btn-ghost"
+                onClick={() => onDeleteCustomLayer(selectedLayer.id)}
+                title="删除此新建图层（可撤回）"
+              >
+                <Trash2 size={13} />
+              </button>
+            )}
+          </div>
+
+          <div className="layer-props-row">
+            {selectedLayer.isCustom && (
+              <input
+                id="input-custom-layer-name"
+                type="text"
+                className="part-note-input"
+                style={{ width: 96, flex: '0 0 auto', height: 24, fontSize: 11 }}
+                aria-label="新建图层名称"
+                value={selectedLayer.name}
+                onChange={(e) => onRenameCustomLayer(selectedLayer.id, e.target.value)}
+              />
+            )}
+            <label className="layer-opacity-inline">
+              <span>不透明度</span>
+              <input
+                id="range-layer-opacity"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(selectedLayer.opacity * 100)}
+                onChange={(e) =>
+                  onUpdateLayerOpacity(selectedLayer.id, Number(e.target.value) / 100, {
+                    coalesceKey: `layer-opacity:${selectedLayer.id}`,
+                    coalesceMs: 700,
+                  })
+                }
+              />
+              <span className="pane-meta" style={{ minWidth: 32, textAlign: 'right' }}>
+                {Math.round(selectedLayer.opacity * 100)}%
+              </span>
+            </label>
+          </div>
+        </div>
+      )}
 
       {/* Gradient Map Editor for Selected Layer */}
       <div className="gradient-editor-panel">

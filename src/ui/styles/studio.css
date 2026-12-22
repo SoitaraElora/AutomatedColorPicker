@@ -1297,58 +1297,110 @@ button {
    Center Pane: WebGL2 Real-time PSD Canvas Stage
    ========================================================================== */
 
-.psd-stage-toolbar {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
-  border-radius: 10px;
-  background: rgba(24, 24, 28, 0.9);
-  border: 1px solid var(--border-medium);
-  backdrop-filter: blur(12px);
-  z-index: 14;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+.psd-dock-header {
+  flex-shrink: 0;
+  background: var(--bg-shell);
+  border-bottom: 1px solid var(--border-hairline);
+  z-index: 6;
   user-select: none;
 }
 
-.psd-stage-toolbar.dragging {
-  border-color: var(--accent);
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.65);
+.psd-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.toolbar-drag-handle {
-  width: 22px;
-  height: 26px;
-  border-radius: 6px;
-  display: grid;
-  place-items: center;
-  color: var(--ink-muted);
-  cursor: grab;
-  touch-action: none;
+.psd-dock-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.psd-dock-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
-  transition: background-color 110ms ease, color 110ms ease;
 }
 
-.toolbar-drag-handle:hover {
+.psd-paint-subbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px 6px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  overflow-x: auto;
+  flex-wrap: wrap;
+}
+
+.paint-color-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px 0 4px;
+  border-radius: 6px;
   background: var(--bg-elevated);
+  border: 1px solid var(--border-medium);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.paint-color-picker input[type='color'] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+
+.paint-color-swatch {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.paint-color-hex {
+  font-family: var(--font-mono);
+  font-size: 11px;
   color: var(--ink-primary);
 }
 
-.toolbar-drag-handle.dragging {
-  cursor: grabbing;
-  background: var(--accent-soft);
-  color: var(--accent);
+.paint-preset-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.paint-slider-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.paint-slider-field input[type='range'] {
+  width: 82px;
+  accent-color: var(--accent);
 }
 
 .toolbar-divider {
   width: 1px;
-  height: 18px;
+  height: 16px;
   background: var(--border-medium);
   margin: 0 3px;
+  flex-shrink: 0;
 }
 
 .psd-viewport {
@@ -1369,6 +1421,20 @@ button {
 
 .psd-viewport.pick-layer {
   cursor: crosshair;
+}
+
+.psd-viewport.paint-mode {
+  cursor: none;
+}
+
+.brush-cursor-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.65);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 12;
 }
 
 .psd-viewport.mat-dark {
@@ -1552,6 +1618,34 @@ button {
   opacity: 0.46;
 }
 
+.layer-row.dragging-layer {
+  background: var(--bg-control);
+  border-color: var(--accent);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+}
+
+.layer-drag-handle {
+  width: 16px;
+  height: 24px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-muted);
+  cursor: grab;
+  flex-shrink: 0;
+  touch-action: none;
+  padding: 0;
+}
+
+.layer-drag-handle:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.layer-drag-handle:active {
+  cursor: grabbing;
+}
+
 .layer-vis-btn {
   width: 24px;
   height: 24px;
@@ -1572,6 +1666,55 @@ button {
   border-radius: 3px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   flex-shrink: 0;
+}
+
+.custom-layer-swatch {
+  display: grid;
+  place-items: center;
+  background: rgba(224, 139, 95, 0.16);
+  border: 1px dashed rgba(224, 139, 95, 0.65);
+  color: var(--accent);
+}
+
+.layer-paint-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(224, 139, 95, 0.22);
+}
+
+.layer-props-strip {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.layer-props-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.layer-opacity-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.layer-opacity-inline input[type='range'] {
+  flex: 1;
+  min-width: 54px;
+  accent-color: var(--accent);
 }
 
 .layer-name {

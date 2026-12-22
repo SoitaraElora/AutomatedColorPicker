@@ -1,5 +1,6 @@
 import type { BlendMode } from 'ag-psd';
 import { buildGradientLut } from '../core/color/gradient.ts';
+import { blendModeToShaderInt } from '../core/psd/blendModes.ts';
 import type { GradientMapConfig, PsdDocumentModel, PsdLayerNode } from '../core/types.ts';
 import { compositeLayersCpu, type CompositorLayerInput } from './compositorCpu.ts';
 
@@ -81,26 +82,91 @@ vec3 okLabToRgb(vec3 lab) {
   return vec3(linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb));
 }
 
-float blendSingle(int mode, float cb, float cs) {
+float colorBurnCh(float cb, float cs) {
+  if (cb >= 1.0) return 1.0;
+  if (cs <= 0.00001) return 0.0;
+  return 1.0 - min(1.0, (1.0 - cb) / cs);
+}
+
+float colorDodgeCh(float cb, float cs) {
+  if (cb <= 0.0) return 0.0;
+  if (cs >= 0.99999) return 1.0;
+  return min(1.0, cb / (1.0 - cs));
+}
+
+float blendSeparable(int mode, float cb, float cs) {
   if (mode == 1) return cb * cs; // multiply
-  if (mode == 2) return 1.0 - (1.0 - cb) * (1.0 - cs); // screen
-  if (mode == 3) return cb < 0.5 ? 2.0 * cb * cs : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs); // overlay
-  if (mode == 4) return min(cb, cs); // darken
-  if (mode == 5) return max(cb, cs); // lighten
-  if (mode == 6) return cs >= 1.0 ? 1.0 : min(1.0, cb / max(0.00001, 1.0 - cs)); // color dodge
-  if (mode == 7) return min(1.0, cb + cs); // linear dodge
-  if (mode == 8) return cs <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - cb) / max(0.00001, cs)); // color burn
-  if (mode == 9) return max(0.0, cb + cs - 1.0); // linear burn
-  if (mode == 10) return cs < 0.5 ? 2.0 * cb * cs : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs); // hard light
-  if (mode == 11) {
+  if (mode == 2) return min(cb, cs); // darken
+  if (mode == 3) return colorBurnCh(cb, cs); // color burn
+  if (mode == 4) return max(0.0, cb + cs - 1.0); // linear burn
+  if (mode == 6) return max(cb, cs); // lighten
+  if (mode == 7) return 1.0 - (1.0 - cb) * (1.0 - cs); // screen
+  if (mode == 8) return colorDodgeCh(cb, cs); // color dodge
+  if (mode == 9) return min(1.0, cb + cs); // linear dodge (Add)
+  if (mode == 11) return cb < 0.5 ? 2.0 * cb * cs : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs); // overlay
+  if (mode == 12) {
     if (cs <= 0.5) return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
     float d = cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(cb);
     return cb + (2.0 * cs - 1.0) * (d - cb);
   } // soft light
-  if (mode == 12) return abs(cb - cs); // difference
-  if (mode == 13) return cb + cs - 2.0 * cb * cs; // exclusion
-  if (mode == 14) return max(0.0, cb - cs); // subtract
+  if (mode == 13) return cs < 0.5 ? 2.0 * cb * cs : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs); // hard light
+  if (mode == 14) return cs <= 0.5 ? colorBurnCh(cb, 2.0 * cs) : colorDodgeCh(cb, 2.0 * cs - 1.0); // vivid light
+  if (mode == 15) return clamp(cb + 2.0 * cs - 1.0, 0.0, 1.0); // linear light
+  if (mode == 16) return cs <= 0.5 ? min(cb, 2.0 * cs) : max(cb, 2.0 * cs - 1.0); // pin light
+  if (mode == 17) return (cb + cs) >= 1.0 ? 1.0 : 0.0; // hard mix
+  if (mode == 18) return abs(cb - cs); // difference
+  if (mode == 19) return cb + cs - 2.0 * cb * cs; // exclusion
+  if (mode == 20) return max(0.0, cb - cs); // subtract
+  if (mode == 21) return cb <= 0.0 ? 0.0 : (cs <= 0.00001 ? 1.0 : min(1.0, cb / cs)); // divide
   return cs;
+}
+
+float pdfLum(vec3 c) {
+  return dot(c, vec3(0.30, 0.59, 0.11));
+}
+
+float pdfSat(vec3 c) {
+  return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+vec3 clipPdfColor(vec3 c) {
+  float l = pdfLum(c);
+  float n = min(c.r, min(c.g, c.b));
+  float x = max(c.r, max(c.g, c.b));
+  if (n < 0.0) {
+    c = l + (c - l) * l / max(0.00001, l - n);
+  }
+  if (x > 1.0) {
+    c = l + (c - l) * (1.0 - l) / max(0.00001, x - l);
+  }
+  return clamp(c, 0.0, 1.0);
+}
+
+vec3 setPdfLum(vec3 c, float targetLum) {
+  float d = targetLum - pdfLum(c);
+  return clipPdfColor(c + vec3(d));
+}
+
+vec3 setPdfSat(vec3 c, float s) {
+  float cmin = min(c.r, min(c.g, c.b));
+  float cmax = max(c.r, max(c.g, c.b));
+  if (cmax <= cmin) return vec3(0.0);
+  return (c - vec3(cmin)) * (s / (cmax - cmin));
+}
+
+vec3 blendRgb(int mode, vec3 cb, vec3 cs) {
+  if (mode == 0) return cs;
+  if (mode == 5) return pdfLum(cs) < pdfLum(cb) ? cs : cb; // darker color
+  if (mode == 10) return pdfLum(cs) > pdfLum(cb) ? cs : cb; // lighter color
+  if (mode == 22) return setPdfLum(setPdfSat(cs, pdfSat(cb)), pdfLum(cb)); // hue
+  if (mode == 23) return setPdfLum(setPdfSat(cb, pdfSat(cs)), pdfLum(cb)); // saturation
+  if (mode == 24) return setPdfLum(cs, pdfLum(cb)); // color
+  if (mode == 25) return setPdfLum(cb, pdfLum(cs)); // luminosity
+  return vec3(
+    blendSeparable(mode, cb.r, cs.r),
+    blendSeparable(mode, cb.g, cs.g),
+    blendSeparable(mode, cb.b, cs.b)
+  );
 }
 
 void main() {
@@ -151,11 +217,7 @@ void main() {
     return;
   }
 
-  vec3 blended = vec3(
-    blendSingle(uBlendMode, dest.r, sRgb.r),
-    blendSingle(uBlendMode, dest.g, sRgb.g),
-    blendSingle(uBlendMode, dest.b, sRgb.b)
-  );
+  vec3 blended = blendRgb(uBlendMode, dest.rgb, sRgb);
 
   float outA = sa + da * (1.0 - sa);
   vec3 cMix = (1.0 - da) * sRgb + da * blended;
@@ -179,29 +241,6 @@ void main() {
   outColor = texture(uLayerTex, localUv);
 }
 `;
-
-function blendModeToInt(mode: BlendMode): number {
-  switch (mode) {
-    case 'multiply': return 1;
-    case 'screen': return 2;
-    case 'overlay': return 3;
-    case 'darken':
-    case 'darker color': return 4;
-    case 'lighten':
-    case 'lighter color': return 5;
-    case 'color dodge': return 6;
-    case 'linear dodge': return 7;
-    case 'color burn': return 8;
-    case 'linear burn': return 9;
-    case 'hard light': return 10;
-    case 'soft light': return 11;
-    case 'difference': return 12;
-    case 'exclusion': return 13;
-    case 'subtract':
-    case 'subtraction': return 14;
-    default: return 0;
-  }
-}
 
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const shader = gl.createShader(type);
@@ -251,9 +290,25 @@ interface FrameTarget {
   readonly tex: WebGLTexture;
 }
 
+export interface LayerPixelOverride {
+  readonly pixels: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+  readonly left: number;
+  readonly top: number;
+}
+
+export interface RenderLayerSpec {
+  readonly id: string;
+  readonly visible: boolean;
+  readonly opacity: number;
+  readonly blendMode: BlendMode;
+  readonly clipping: boolean;
+}
+
 /**
- * Hardware-accelerated WebGL2 real-time PSD + Gradient Map compositor.
- * Falls back gracefully to CPU Canvas compositing if WebGL2 is unavailable.
+ * Hardware-accelerated WebGL2 real-time PSD + Gradient Map + Paint Layer compositor.
+ * Supports all 26 Procreate blend modes, live per-layer pixel updates, and CPU fallback.
  */
 export class PsdPreviewRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -271,11 +326,13 @@ export class PsdPreviewRenderer {
   private pingB: FrameTarget | null = null;
   private clipTarget: FrameTarget | null = null;
   private lutTex: WebGLTexture | null = null;
+  private lastCompositeTarget: FrameTarget | null = null;
 
   private fboWidth = 0;
   private fboHeight = 0;
   private currentDoc: PsdDocumentModel | null = null;
   private layerTextures = new Map<string, WebGLTexture>();
+  private overrideTextures = new Map<string, { tex: WebGLTexture; meta: LayerPixelOverride }>();
   private layerMap = new Map<string, PsdLayerNode>();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -352,6 +409,7 @@ export class PsdPreviewRenderer {
     this.pingA = makeTarget();
     this.pingB = makeTarget();
     this.clipTarget = makeTarget();
+    this.lastCompositeTarget = this.pingA;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.fboWidth = width;
     this.fboHeight = height;
@@ -368,6 +426,7 @@ export class PsdPreviewRenderer {
     this.pingA = null;
     this.pingB = null;
     this.clipTarget = null;
+    this.lastCompositeTarget = null;
     this.fboWidth = 0;
     this.fboHeight = 0;
   }
@@ -378,8 +437,12 @@ export class PsdPreviewRenderer {
       for (const tex of this.layerTextures.values()) {
         gl.deleteTexture(tex);
       }
+      for (const entry of this.overrideTextures.values()) {
+        gl.deleteTexture(entry.tex);
+      }
     }
     this.layerTextures.clear();
+    this.overrideTextures.clear();
   }
 
   /**
@@ -432,18 +495,129 @@ export class PsdPreviewRenderer {
     }
   }
 
+  /**
+   * Uploads or updates a single layer's live painted/custom pixel buffer without reloading the PSD.
+   */
+  public setLayerPixelOverride(layerId: string, override: LayerPixelOverride | null): void {
+    const gl = this.gl;
+    const existing = this.overrideTextures.get(layerId);
+
+    if (!override) {
+      if (existing) {
+        gl?.deleteTexture(existing.tex);
+        this.overrideTextures.delete(layerId);
+      }
+      return;
+    }
+
+    if (!gl) {
+      this.overrideTextures.set(layerId, {
+        tex: null as unknown as WebGLTexture,
+        meta: override,
+      });
+      return;
+    }
+
+    const tex = existing?.tex ?? gl.createTexture();
+    if (!tex) return;
+
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      override.width,
+      override.height,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      override.pixels,
+    );
+    this.overrideTextures.set(layerId, { tex, meta: override });
+  }
+
+  public syncLayerPixelOverrides(overrides: ReadonlyMap<string, LayerPixelOverride>): void {
+    for (const id of [...this.overrideTextures.keys()]) {
+      if (!overrides.has(id)) {
+        this.setLayerPixelOverride(id, null);
+      }
+    }
+    for (const [id, meta] of overrides.entries()) {
+      const prev = this.overrideTextures.get(id)?.meta;
+      if (prev !== meta) {
+        this.setLayerPixelOverride(id, meta);
+      }
+    }
+  }
+
+  /**
+   * Reads back the latest rendered composite canvas as top-down RGBA bytes
+   * (used by Reference-All-Layers Paint Bucket and Canvas Eyedropper).
+   */
+  public readCompositePixels(): Uint8ClampedArray | null {
+    const doc = this.currentDoc;
+    if (!doc) return null;
+    const w = doc.previewWidth;
+    const h = doc.previewHeight;
+
+    if (this.gl && this.lastCompositeTarget) {
+      const gl = this.gl;
+      const out = new Uint8Array(w * h * 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.lastCompositeTarget.fbo);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return new Uint8ClampedArray(out.buffer);
+    }
+
+    if (this.ctx2d) {
+      return this.ctx2d.getImageData(0, 0, w, h).data;
+    }
+    return null;
+  }
+
   public render(params: {
     readonly gradientMaps: Record<string, GradientMapConfig>;
     readonly visibilityOverrides: Record<string, boolean>;
+    readonly renderLayers?: readonly RenderLayerSpec[];
     readonly bypassGradientMaps?: boolean;
   }): void {
     const doc = this.currentDoc;
     if (!doc) return;
 
     const effectiveVis = this.computeEffectiveVisibility(doc, params.visibilityOverrides);
+    const layerSpecs: readonly RenderLayerSpec[] =
+      params.renderLayers ??
+      doc.renderOrderIds
+        .map((id) => {
+          const layer = this.layerMap.get(id);
+          if (!layer) return null;
+          return {
+            id,
+            visible: effectiveVis.get(id) ?? layer.effectiveVisible,
+            opacity: layer.opacity,
+            blendMode: layer.blendMode,
+            clipping: layer.clipping,
+          };
+        })
+        .filter((item): item is RenderLayerSpec => item !== null);
 
-    if (!this.gl || !this.compositeProg || !this.blitProg || !this.clipCopyProg || !this.pingA || !this.pingB || !this.clipTarget || !this.lutTex) {
-      this.renderCpuFallback(doc, effectiveVis, params.gradientMaps, Boolean(params.bypassGradientMaps));
+    if (
+      !this.gl ||
+      !this.compositeProg ||
+      !this.blitProg ||
+      !this.clipCopyProg ||
+      !this.pingA ||
+      !this.pingB ||
+      !this.clipTarget ||
+      !this.lutTex
+    ) {
+      this.renderCpuFallback(doc, layerSpecs, params.gradientMaps, Boolean(params.bypassGradientMaps));
       return;
     }
 
@@ -464,36 +638,45 @@ export class PsdPreviewRenderer {
     let clipBaseVisible = false;
     let clipBaseOpacity = 1;
 
-    for (const id of doc.renderOrderIds) {
-      const layer = this.layerMap.get(id);
-      const tex = this.layerTextures.get(id);
-      if (!layer || !tex) continue;
+    for (const spec of layerSpecs) {
+      const ovEntry = this.overrideTextures.get(spec.id);
+      const baseLayer = this.layerMap.get(spec.id);
+      const tex = ovEntry ? ovEntry.tex : this.layerTextures.get(spec.id);
+      const left = ovEntry ? ovEntry.meta.left : baseLayer?.previewLeft ?? 0;
+      const top = ovEntry ? ovEntry.meta.top : baseLayer?.previewTop ?? 0;
+      const lw = ovEntry ? ovEntry.meta.width : baseLayer?.previewWidth ?? 0;
+      const lh = ovEntry ? ovEntry.meta.height : baseLayer?.previewHeight ?? 0;
 
-      const isVisible = effectiveVis.get(id) ?? layer.effectiveVisible;
-
-      const rectX = layer.previewLeft / w;
-      const rectY = layer.previewTop / h;
-      const rectW = Math.max(1e-5, layer.previewWidth / w);
-      const rectH = Math.max(1e-5, layer.previewHeight / h);
-
-      if (!layer.clipping) {
-        clipBaseVisible = isVisible && layer.opacity > 0;
-        clipBaseOpacity = layer.opacity;
-        if (clipBaseVisible) {
+      if (!spec.clipping) {
+        clipBaseVisible = Boolean(tex && lw > 0 && lh > 0) && spec.visible && spec.opacity > 0;
+        clipBaseOpacity = spec.opacity;
+        if (clipBaseVisible && tex) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipTarget.fbo);
           gl.useProgram(this.clipCopyProg);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, tex);
           gl.uniform1i(gl.getUniformLocation(this.clipCopyProg, 'uLayerTex'), 0);
-          gl.uniform4f(gl.getUniformLocation(this.clipCopyProg, 'uLayerRect'), rectX, rectY, rectW, rectH);
+          gl.uniform4f(
+            gl.getUniformLocation(this.clipCopyProg, 'uLayerRect'),
+            left / w,
+            top / h,
+            Math.max(1e-5, lw / w),
+            Math.max(1e-5, lh / h),
+          );
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         }
       }
 
-      if (!isVisible || layer.opacity <= 0) continue;
-      if (layer.clipping && !clipBaseVisible) continue;
+      if (!tex || lw <= 0 || lh <= 0) continue;
+      if (!spec.visible || spec.opacity <= 0) continue;
+      if (spec.clipping && !clipBaseVisible) continue;
 
-      const gm = params.bypassGradientMaps ? undefined : params.gradientMaps[id];
+      const rectX = left / w;
+      const rectY = top / h;
+      const rectW = Math.max(1e-5, lw / w);
+      const rectH = Math.max(1e-5, lh / h);
+
+      const gm = params.bypassGradientMaps ? undefined : params.gradientMaps[spec.id];
       const hasGrad = Boolean(gm && gm.enabled && gm.strength > 0 && gm.stops.length > 0);
       if (hasGrad && gm) {
         const lut = buildGradientLut(gm.stops, gm.interpolation);
@@ -522,9 +705,9 @@ export class PsdPreviewRenderer {
       gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uLutTex'), 3);
 
       gl.uniform4f(gl.getUniformLocation(this.compositeProg, 'uLayerRect'), rectX, rectY, rectW, rectH);
-      gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uOpacity'), layer.opacity);
-      gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uBlendMode'), blendModeToInt(layer.blendMode));
-      gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uUseClip'), layer.clipping ? 1 : 0);
+      gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uOpacity'), spec.opacity);
+      gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uBlendMode'), blendModeToShaderInt(spec.blendMode));
+      gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uUseClip'), spec.clipping ? 1 : 0);
       gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uClipOpacity'), clipBaseOpacity);
       gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uHasGradient'), hasGrad ? 1 : 0);
       gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uGradStrength'), gm?.strength ?? 0);
@@ -540,6 +723,8 @@ export class PsdPreviewRenderer {
       readTarget = writeTarget;
       writeTarget = tmp;
     }
+
+    this.lastCompositeTarget = readTarget;
 
     // Final blit to canvas screen
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -581,7 +766,7 @@ export class PsdPreviewRenderer {
 
   private renderCpuFallback(
     doc: PsdDocumentModel,
-    effectiveVis: Map<string, boolean>,
+    layerSpecs: readonly RenderLayerSpec[],
     gradientMaps: Record<string, GradientMapConfig>,
     bypass: boolean,
   ): void {
@@ -589,21 +774,27 @@ export class PsdPreviewRenderer {
     if (!ctx) return;
 
     const inputs: CompositorLayerInput[] = [];
-    for (const id of doc.renderOrderIds) {
-      const layer = this.layerMap.get(id);
-      if (!layer || !layer.previewPixels) continue;
+    for (const spec of layerSpecs) {
+      const ov = this.overrideTextures.get(spec.id)?.meta;
+      const layer = this.layerMap.get(spec.id);
+      const pixels = ov ? ov.pixels : layer?.previewPixels;
+      const width = ov ? ov.width : layer?.previewWidth ?? 0;
+      const height = ov ? ov.height : layer?.previewHeight ?? 0;
+      const left = ov ? ov.left : layer?.previewLeft ?? 0;
+      const top = ov ? ov.top : layer?.previewTop ?? 0;
+      if (!pixels || width <= 0 || height <= 0) continue;
       inputs.push({
-        id,
-        visible: effectiveVis.get(id) ?? layer.effectiveVisible,
-        opacity: layer.opacity,
-        blendMode: layer.blendMode,
-        clipping: layer.clipping,
-        left: layer.previewLeft,
-        top: layer.previewTop,
-        width: layer.previewWidth,
-        height: layer.previewHeight,
-        pixels: layer.previewPixels,
-        gradientMap: bypass ? undefined : gradientMaps[id],
+        id: spec.id,
+        visible: spec.visible,
+        opacity: spec.opacity,
+        blendMode: spec.blendMode,
+        clipping: spec.clipping,
+        left,
+        top,
+        width,
+        height,
+        pixels,
+        gradientMap: bypass ? undefined : gradientMaps[spec.id],
       });
     }
 
