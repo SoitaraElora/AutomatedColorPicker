@@ -989,6 +989,8 @@ export function App() {
             parts={parts}
             missingColors={missingColors}
             ignoredRegions={ignoredRegions}
+            psdLayers={psdDoc?.layers ?? []}
+            layerTags={layerTags}
             selectedPartId={selectedPartId}
             highlightedMissingId={highlightedMissingId}
             eyedropperIntent={eyedropperIntent}
@@ -1000,6 +1002,7 @@ export function App() {
                 setSelectedLayerId(found.mappedLayerIds[0]);
               }
             }}
+            onPromoteMissingToPart={handlePromoteMissingToPart}
             onSampleComplete={handleCardSampleComplete}
             onImportCardFile={handleImportCardFile}
           />

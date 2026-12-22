@@ -2,21 +2,34 @@ import {
   Eye,
   EyeOff,
   Maximize2,
-  Minimize2,
   Pipette,
-  PlusCircle,
+  Plus,
+  RotateCcw,
+  Tag,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
-import type {
-  ColorCardImage,
-  ColorPart,
-  IgnoredRegion,
-  MissingColorCluster,
-  NormalizedPoint,
+import {
+  CATEGORY_METADATA,
+  type ColorCardImage,
+  type ColorPart,
+  type IgnoredRegion,
+  type LayerSemanticTag,
+  type MissingColorCluster,
+  type NormalizedPoint,
+  type PsdLayerNode,
 } from '../../core/types.ts';
 
 export type EyedropperIntent =
@@ -30,11 +43,14 @@ interface ColorCardPanelProps {
   readonly parts: readonly ColorPart[];
   readonly missingColors: readonly MissingColorCluster[];
   readonly ignoredRegions: readonly IgnoredRegion[];
+  readonly psdLayers: readonly PsdLayerNode[];
+  readonly layerTags: Record<string, LayerSemanticTag>;
   readonly selectedPartId: string | null;
   readonly highlightedMissingId: string | null;
   readonly eyedropperIntent: EyedropperIntent;
   readonly onSetEyedropperIntent: (intent: EyedropperIntent) => void;
   readonly onSelectPart: (partId: string) => void;
+  readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
   readonly onSampleComplete: (
     point: NormalizedPoint,
     hex: string,
@@ -52,28 +68,194 @@ interface LoupeState {
   readonly hex: string;
 }
 
+interface ResolvedColorMarker {
+  readonly key: string;
+  readonly partId: string;
+  readonly partIndex: number;
+  readonly label: string;
+  readonly roleText: string | null;
+  readonly targetLayerText: string | null;
+  readonly hex: string;
+  readonly point: NormalizedPoint;
+}
+
+function resolveMappedLayerText(
+  part: ColorPart,
+  psdLayers: readonly PsdLayerNode[],
+  layerTags: Record<string, LayerSemanticTag>,
+): string | null {
+  if (part.mappedLayerIds.length === 0) return null;
+  const names = part.mappedLayerIds.map((id) => {
+    const layer = psdLayers.find((l) => l.id === id);
+    const tag = layerTags[id];
+    if (tag && layer && tag.label !== layer.name) {
+      return tag.label;
+    }
+    return layer?.name ?? tag?.label ?? id;
+  });
+  const joined = names.join('、');
+  return joined || null;
+}
+
+/**
+ * Expands each recognized ColorPart into 1 or more spatially distinct color markers
+ * so multi-circle swatch parts (e.g. `头发 + 阴影 + 阴影2` or `衣服1` base+shadow)
+ * display a clear label on EVERY sampled color spot in fullscreen view.
+ */
+function buildColorMarkers(
+  parts: readonly ColorPart[],
+  psdLayers: readonly PsdLayerNode[],
+  layerTags: Record<string, LayerSemanticTag>,
+): ResolvedColorMarker[] {
+  const markers: ResolvedColorMarker[] = [];
+
+  parts.forEach((part, idx) => {
+    const partIndex = idx + 1;
+    const mappedText = resolveMappedLayerText(part, psdLayers, layerTags);
+    const targetLayerText =
+      mappedText && mappedText !== part.label ? mappedText : null;
+
+    const distinctPoints: Array<{
+      readonly point: NormalizedPoint;
+      readonly hex: string;
+      readonly lightness: number;
+    }> = [];
+
+    for (const c of part.colors) {
+      if (!c.point) continue;
+      const tooClose = distinctPoints.some(
+        (existing) =>
+          Math.hypot(existing.point.x - c.point!.x, existing.point.y - c.point!.y) < 0.036,
+      );
+      if (!tooClose) {
+        distinctPoints.push({ point: c.point, hex: c.hex, lightness: c.lightness });
+      }
+    }
+
+    if (distinctPoints.length === 0) {
+      const mainHex = part.colors[Math.floor(part.colors.length / 2)]?.hex ?? '#888888';
+      markers.push({
+        key: `${part.id}_anchor`,
+        partId: part.id,
+        partIndex,
+        label: part.label,
+        roleText: null,
+        targetLayerText,
+        hex: mainHex,
+        point: part.anchor,
+      });
+      return;
+    }
+
+    if (distinctPoints.length === 1) {
+      const only = distinctPoints[0];
+      markers.push({
+        key: `${part.id}_0`,
+        partId: part.id,
+        partIndex,
+        label: part.label,
+        roleText: null,
+        targetLayerText,
+        hex: only.hex,
+        point: only.point,
+      });
+      return;
+    }
+
+    // Multiple spatially distinct sampled colors for this part: label shade role on each spot
+    const sorted = [...distinctPoints].sort((a, b) => a.lightness - b.lightness);
+    sorted.forEach((item, cIdx) => {
+      const roleText =
+        sorted.length === 2
+          ? cIdx === 0
+            ? '暗部'
+            : '主/亮色'
+          : cIdx === 0
+            ? '暗部'
+            : cIdx === sorted.length - 1
+              ? '亮部'
+              : '主色';
+      markers.push({
+        key: `${part.id}_${cIdx}`,
+        partId: part.id,
+        partIndex,
+        label: part.label,
+        roleText,
+        targetLayerText: cIdx === Math.floor(sorted.length / 2) ? targetLayerText : null,
+        hex: item.hex,
+        point: item.point,
+      });
+    });
+  });
+
+  return markers;
+}
+
 export function ColorCardPanel({
   card,
   parts,
   missingColors,
   ignoredRegions,
+  psdLayers,
+  layerTags,
   selectedPartId,
   highlightedMissingId,
   eyedropperIntent,
   onSetEyedropperIntent,
   onSelectPart,
+  onPromoteMissingToPart,
   onSampleComplete,
   onImportCardFile,
 }: ColorCardPanelProps) {
-  const [expanded, setExpanded] = useState(false);
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [showPins, setShowPins] = useState(true);
+  const [showLabels, setShowLabels] = useState(true);
   const [showWaste, setShowWaste] = useState(true);
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
+
+  // Fullscreen zoom/pan viewport state
+  const [fsZoom, setFsZoom] = useState(1);
+  const [fsPan, setFsPan] = useState({ x: 0, y: 0 });
+  const [isDraggingPan, setIsDraggingPan] = useState(false);
+
   const frameRef = useRef<HTMLDivElement>(null);
+  const fsViewportRef = useRef<HTMLDivElement>(null);
+  const fsFrameRef = useRef<HTMLDivElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Multi-touch pinch + drag pan trackers for fullscreen viewport (mouse + iPad Safari)
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const pinchStartRef = useRef<{
+    dist: number;
+    zoom: number;
+    midX: number;
+    midY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+
   const isPicking = eyedropperIntent.mode !== 'idle';
+  const markers = buildColorMarkers(parts, psdLayers, layerTags);
+  const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
+
+  const openFullscreen = () => {
+    if (!card) return;
+    setLoupe(null);
+    setFsZoom(1);
+    setFsPan({ x: 0, y: 0 });
+    setFullscreenOpen(true);
+  };
+
+  const closeFullscreen = () => {
+    setLoupe(null);
+    setIsDraggingPan(false);
+    pointersRef.current.clear();
+    panStartRef.current = null;
+    pinchStartRef.current = null;
+    setFullscreenOpen(false);
+  };
 
   // Draw crisp zoomed pixels inside the magnified eyedropper loupe
   useEffect(() => {
@@ -103,24 +285,63 @@ export function ColorCardPanel({
       }
     }
     ctx.putImageData(out, 0, 0);
-  }, [loupe, card]);
+  }, [loupe, card, fullscreenOpen]);
 
-  const computePointFromEvent = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!frameRef.current || !card) return null;
-    const rect = frameRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const localX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-    const localY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
-    const nx = localX / rect.width;
-    const ny = localY / rect.height;
+  // Escape key closes eyedropper first, then fullscreen lightbox
+  useEffect(() => {
+    if (!fullscreenOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isPicking) {
+          onSetEyedropperIntent({ mode: 'idle' });
+        } else {
+          setLoupe(null);
+          setFullscreenOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreenOpen, isPicking, onSetEyedropperIntent]);
+
+  // Non-passive mouse wheel zoom on fullscreen viewport
+  useEffect(() => {
+    if (!fullscreenOpen) return;
+    const vp = fsViewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.14 : 0.88;
+      setFsZoom((z) => Number(Math.max(0.5, Math.min(5, z * factor)).toFixed(2)));
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [fullscreenOpen]);
+
+  const computePointFromEvent = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    imageFrameEl: HTMLDivElement | null,
+    loupeHostEl: HTMLDivElement | null,
+  ) => {
+    if (!imageFrameEl || !loupeHostEl || !card) return null;
+    const imgRect = imageFrameEl.getBoundingClientRect();
+    const hostRect = loupeHostEl.getBoundingClientRect();
+    if (imgRect.width <= 0 || imgRect.height <= 0) return null;
+    const clampedX = Math.max(imgRect.left, Math.min(imgRect.right, e.clientX));
+    const clampedY = Math.max(imgRect.top, Math.min(imgRect.bottom, e.clientY));
+    const nx = (clampedX - imgRect.left) / imgRect.width;
+    const ny = (clampedY - imgRect.top) / imgRect.height;
+    const localX = clampedX - hostRect.left;
+    const localY = clampedY - hostRect.top;
     const sample = samplePixelPatch(card.imageData, { x: nx, y: ny }, 1);
     return { localX, localY, nx, ny, sample };
   };
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+  // Sidebar compact card eyedropper pointer handlers
+  const handleCompactPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const info = computePointFromEvent(e);
+    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
     if (!info) return;
     setLoupe({
       localX: info.localX,
@@ -131,10 +352,10 @@ export function ColorCardPanel({
     });
   };
 
-  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleCompactPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
     if (e.buttons === 0 && e.pointerType === 'mouse' && !loupe) return;
-    const info = computePointFromEvent(e);
+    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
     if (!info) return;
     setLoupe({
       localX: info.localX,
@@ -145,9 +366,9 @@ export function ColorCardPanel({
     });
   };
 
-  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleCompactPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
-    const info = computePointFromEvent(e);
+    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
     setLoupe(null);
     if (!info) return;
     onSampleComplete(
@@ -157,6 +378,509 @@ export function ColorCardPanel({
       info.sample.lightness,
     );
   };
+
+  // Fullscreen viewport pointer handlers (supports both eyedropper + 1-finger/mouse pan + 2-finger pinch zoom)
+  const handleFsPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!card) return;
+
+    if (isPicking) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      if (!info) return;
+      setLoupe({
+        localX: info.localX,
+        localY: info.localY,
+        nx: info.nx,
+        ny: info.ny,
+        hex: info.sample.hex,
+      });
+      return;
+    }
+
+    // Do not start panning when clicking an interactive marker button
+    if ((e.target as HTMLElement).closest('button')) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      const pts = [...pointersRef.current.values()];
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      pinchStartRef.current = {
+        dist,
+        zoom: fsZoom,
+        midX: (pts[0].x + pts[1].x) / 2,
+        midY: (pts[0].y + pts[1].y) / 2,
+        panX: fsPan.x,
+        panY: fsPan.y,
+      };
+      panStartRef.current = null;
+      setIsDraggingPan(true);
+    } else if (pointersRef.current.size === 1) {
+      panStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        panX: fsPan.x,
+        panY: fsPan.y,
+      };
+      pinchStartRef.current = null;
+      setIsDraggingPan(true);
+    }
+  };
+
+  const handleFsPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!card) return;
+
+    if (isPicking) {
+      if (e.buttons === 0 && e.pointerType === 'mouse' && !loupe) return;
+      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      if (!info) return;
+      setLoupe({
+        localX: info.localX,
+        localY: info.localY,
+        nx: info.nx,
+        ny: info.ny,
+        hex: info.sample.hex,
+      });
+      return;
+    }
+
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = [...pointersRef.current.values()];
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const nextZoom = Number(
+        Math.max(0.5, Math.min(5, pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist))).toFixed(2),
+      );
+      setFsZoom(nextZoom);
+      setFsPan({
+        x: pinchStartRef.current.panX + (midX - pinchStartRef.current.midX),
+        y: pinchStartRef.current.panY + (midY - pinchStartRef.current.midY),
+      });
+    } else if (pointersRef.current.size === 1 && panStartRef.current) {
+      setFsPan({
+        x: panStartRef.current.panX + (e.clientX - panStartRef.current.x),
+        y: panStartRef.current.panY + (e.clientY - panStartRef.current.y),
+      });
+    }
+  };
+
+  const handleFsPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (isPicking && card) {
+      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      setLoupe(null);
+      if (!info) return;
+      onSampleComplete(
+        { x: info.nx, y: info.ny },
+        info.sample.hex,
+        info.sample.rgb,
+        info.sample.lightness,
+      );
+      return;
+    }
+
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+    if (pointersRef.current.size === 0) {
+      panStartRef.current = null;
+      setIsDraggingPan(false);
+    }
+  };
+
+  const eyedropperBannerText =
+    eyedropperIntent.mode === 'pick-gradient-stop'
+      ? '吸色模式：按住拖动取色，松手设为当前渐变节点颜色'
+      : eyedropperIntent.mode === 'add-to-part'
+        ? `补采模式：点选色卡添加颜色到「${eyedropperIntent.label}」`
+        : '新建部位模式：按住色卡取色，松手新增部位';
+
+  const fullscreenModal =
+    fullscreenOpen && card && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            id="card-fullscreen-overlay"
+            className="card-fullscreen-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="色卡全屏检视与标点识别"
+          >
+            {/* Fullscreen Top Toolbar */}
+            <header className="card-fs-header">
+              <div className="card-fs-group">
+                <strong style={{ fontSize: 13.5, color: 'var(--ink-primary)' }}>
+                  色卡全屏检视
+                </strong>
+                <span className="pane-meta">
+                  {card.fileName} · {card.width}×{card.height}
+                </span>
+              </div>
+
+              <div className="card-fs-group">
+                <button
+                  id="btn-card-zoom-out"
+                  type="button"
+                  className="btn btn-icon-sm btn-surface"
+                  onClick={() =>
+                    setFsZoom((z) => Number(Math.max(0.5, z / 1.25).toFixed(2)))
+                  }
+                  title="缩小色卡"
+                >
+                  <ZoomOut size={14} />
+                </button>
+                <span
+                  id="card-fs-zoom-readout"
+                  className="pane-meta"
+                  style={{ minWidth: 44, textAlign: 'center', color: 'var(--ink-primary)' }}
+                >
+                  {Math.round(fsZoom * 100)}%
+                </span>
+                <button
+                  id="btn-card-zoom-in"
+                  type="button"
+                  className="btn btn-icon-sm btn-surface"
+                  onClick={() =>
+                    setFsZoom((z) => Number(Math.min(5, z * 1.25).toFixed(2)))
+                  }
+                  title="放大色卡"
+                >
+                  <ZoomIn size={14} />
+                </button>
+                <button
+                  id="btn-card-zoom-reset"
+                  type="button"
+                  className="btn btn-sm btn-surface"
+                  onClick={() => {
+                    setFsZoom(1);
+                    setFsPan({ x: 0, y: 0 });
+                  }}
+                  title="重置缩放与位置"
+                >
+                  <RotateCcw size={12} />
+                  <span>适应</span>
+                </button>
+
+                <span className="toolbar-divider" />
+
+                <button
+                  id="btn-fs-toggle-labels"
+                  type="button"
+                  className={`btn btn-sm ${showLabels && showPins ? 'btn-active' : 'btn-surface'}`}
+                  onClick={() => {
+                    if (!showPins) {
+                      setShowPins(true);
+                      setShowLabels(true);
+                    } else {
+                      setShowLabels((v) => !v);
+                    }
+                  }}
+                  title="在标点上直接显示该颜色被选作的部位与绑定图层"
+                >
+                  <Tag size={12} />
+                  <span>用途标签</span>
+                </button>
+
+                <button
+                  id="btn-fs-toggle-pins"
+                  type="button"
+                  className={`btn btn-sm ${showPins ? 'btn-active' : 'btn-surface'}`}
+                  onClick={() => setShowPins((v) => !v)}
+                  title="显示/隐藏全部颜色标点"
+                >
+                  {showPins ? <Eye size={12} /> : <EyeOff size={12} />}
+                  <span>标点</span>
+                </button>
+
+                <button
+                  id="btn-fs-toggle-waste"
+                  type="button"
+                  className={`btn btn-sm ${showWaste ? 'btn-active' : 'btn-surface'}`}
+                  onClick={() => setShowWaste((v) => !v)}
+                  title="显示/隐藏已屏蔽的废色/文字/水印区"
+                >
+                  <span>废色层 ({ignoredRegions.length})</span>
+                </button>
+
+                <span className="toolbar-divider" />
+
+                <button
+                  id="btn-fs-eyedropper"
+                  type="button"
+                  className={`btn btn-sm ${eyedropperIntent.mode === 'create-part' ? 'btn-accent' : 'btn-surface'}`}
+                  onClick={() =>
+                    onSetEyedropperIntent(
+                      eyedropperIntent.mode === 'create-part'
+                        ? { mode: 'idle' }
+                        : { mode: 'create-part' },
+                    )
+                  }
+                  title="在全屏放大状态下用吸管新建自定义部位"
+                >
+                  <Pipette size={12} />
+                  <span>吸色新建</span>
+                </button>
+              </div>
+
+              <div className="card-fs-group">
+                <button
+                  id="btn-close-card-fullscreen"
+                  type="button"
+                  className="btn btn-sm btn-surface"
+                  onClick={closeFullscreen}
+                  title="关闭全屏检视 (Esc)"
+                >
+                  <X size={14} />
+                  <span>关闭</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Fullscreen Zoom & Pan Canvas Stage */}
+            <div
+              ref={fsViewportRef}
+              className={`card-fs-viewport ${isPicking ? 'picking' : isDraggingPan ? 'dragging' : ''}`}
+              onPointerDown={handleFsPointerDown}
+              onPointerMove={handleFsPointerMove}
+              onPointerUp={handleFsPointerUp}
+              onPointerCancel={handleFsPointerUp}
+            >
+              {isPicking && (
+                <div className="card-mode-banner" style={{ maxWidth: 680, margin: '0 auto' }}>
+                  <span>{eyedropperBannerText}</span>
+                  <button
+                    type="button"
+                    className="btn btn-icon-sm btn-ghost"
+                    onClick={() => onSetEyedropperIntent({ mode: 'idle' })}
+                    title="退出吸色"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
+              <div
+                ref={fsFrameRef}
+                className="card-fs-canvas-wrap"
+                style={
+                  {
+                    transform: `translate3d(${fsPan.x}px, ${fsPan.y}px, 0) scale(${fsZoom})`,
+                    '--card-zoom': fsZoom,
+                  } as CSSProperties
+                }
+              >
+                <img src={card.objectUrl} alt="色卡全屏参考图" draggable={false} />
+
+                {/* Ignored Waste / Text / Watermark Overlays */}
+                {showWaste &&
+                  ignoredRegions.map((ig) => (
+                    <div
+                      key={ig.id}
+                      className="card-waste-box"
+                      style={{
+                        left: `${ig.region.x * 100}%`,
+                        top: `${ig.region.y * 100}%`,
+                        width: `${ig.region.width * 100}%`,
+                        height: `${ig.region.height * 100}%`,
+                      }}
+                      title={`已屏蔽废色区域：${ig.reason}`}
+                    >
+                      <span className="card-waste-tag">
+                        已屏蔽 · {ig.reason || (ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色')}
+                      </span>
+                    </div>
+                  ))}
+
+                {/* Fullscreen Labeled Color Markers */}
+                {showPins &&
+                  !isPicking &&
+                  markers.map((m) => {
+                    const isSel = m.partId === selectedPartId;
+                    if (!showLabels) {
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          className={`card-pin ${isSel ? 'selected' : ''}`}
+                          style={{
+                            left: `${m.point.x * 100}%`,
+                            top: `${m.point.y * 100}%`,
+                            backgroundColor: m.hex,
+                            color: getContrastInk(m.hex),
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectPart(m.partId);
+                          }}
+                          title={`${m.partIndex}. ${m.label}${m.roleText ? ` · ${m.roleText}` : ''} (${m.hex})`}
+                        >
+                          {m.partIndex}
+                        </button>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={m.key}
+                        type="button"
+                        className={`card-label-pin ${isSel ? 'selected' : ''} ${m.point.x > 0.72 ? 'flip-left' : ''}`}
+                        style={{
+                          left: `${m.point.x * 100}%`,
+                          top: `${m.point.y * 100}%`,
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectPart(m.partId);
+                        }}
+                        title={`${m.partIndex}. ${m.label}${m.roleText ? `（${m.roleText}）` : ''} · ${m.hex}${m.targetLayerText ? ` → PSD 图层：${m.targetLayerText}` : ''}`}
+                      >
+                        <span
+                          className="card-label-pin-dot"
+                          style={{
+                            backgroundColor: m.hex,
+                            color: getContrastInk(m.hex),
+                          }}
+                        >
+                          {m.partIndex}
+                        </span>
+                        <span className="card-label-pin-text">{m.label}</span>
+                        {m.roleText && (
+                          <span className="card-label-pin-role">{m.roleText}</span>
+                        )}
+                        {m.targetLayerText && (
+                          <span className="card-label-pin-target">→ {m.targetLayerText}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+
+                {/* Fullscreen Missing Color Callout Pills */}
+                {showPins &&
+                  !isPicking &&
+                  missingColors.map((mc) => {
+                    const isHi = mc.id === highlightedMissingId;
+                    return (
+                      <button
+                        key={mc.id}
+                        type="button"
+                        className={`card-label-pin missing ${isHi ? 'selected' : ''} ${mc.anchor.x > 0.72 ? 'flip-left' : ''}`}
+                        style={{
+                          left: `${mc.anchor.x * 100}%`,
+                          top: `${mc.anchor.y * 100}%`,
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPromoteMissingToPart?.(mc);
+                        }}
+                        title={`疑似遗漏色：${mc.suggestedLabel} (${mc.hex}) — 点击直接收录为正式部位`}
+                      >
+                        <span
+                          className="card-label-pin-dot"
+                          style={{
+                            backgroundColor: mc.hex,
+                            color: getContrastInk(mc.hex),
+                          }}
+                        >
+                          !
+                        </span>
+                        <span className="card-label-pin-text">
+                          疑似遗漏 · {mc.suggestedLabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+
+              {/* Crisp Untransformed Magnified Eyedropper Loupe inside Fullscreen */}
+              {loupe && (
+                <div
+                  className="eyedropper-loupe"
+                  style={{ left: loupe.localX, top: loupe.localY }}
+                >
+                  <div className="loupe-ring" style={{ borderColor: loupe.hex }}>
+                    <canvas ref={loupeCanvasRef} width={11} height={11} />
+                    <div className="loupe-crosshair" />
+                  </div>
+                  <div className="loupe-hex">{loupe.hex}</div>
+                </div>
+              )}
+            </div>
+
+            {/* Fullscreen Bottom Quick Inspector Bar */}
+            <footer className="card-fs-footer">
+              {selectedPart ? (
+                <>
+                  <div className="card-fs-inspector-main">
+                    <span
+                      className="part-index"
+                      style={{
+                        backgroundColor:
+                          selectedPart.colors[Math.floor(selectedPart.colors.length / 2)]?.hex ??
+                          '#666666',
+                        color: getContrastInk(
+                          selectedPart.colors[Math.floor(selectedPart.colors.length / 2)]?.hex ??
+                            '#666666',
+                        ),
+                      }}
+                    >
+                      {parts.findIndex((p) => p.id === selectedPart.id) + 1}
+                    </span>
+                    <strong style={{ fontSize: 13 }}>{selectedPart.label}</strong>
+                    <span className="layer-badge">
+                      {CATEGORY_METADATA[selectedPart.category].label} · {selectedPart.subPart}
+                    </span>
+                    {(() => {
+                      const target = resolveMappedLayerText(selectedPart, psdLayers, layerTags);
+                      return target ? (
+                        <span className="layer-tag-pill role-paint">已配对 PSD：{target}</span>
+                      ) : (
+                        <span className="layer-badge">未绑定 PSD 图层</span>
+                      );
+                    })()}
+                    <div className="swatch-row">
+                      {selectedPart.colors.map((c, idx) => (
+                        <span key={`${c.hex}_${idx}`} className="swatch-chip">
+                          <span className="swatch-dot" style={{ backgroundColor: c.hex }} />
+                          <span>{c.hex}</span>
+                        </span>
+                      ))}
+                    </div>
+                    {selectedPart.notes && (
+                      <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                        备注：{selectedPart.notes}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent"
+                    onClick={() =>
+                      onSetEyedropperIntent({
+                        mode: 'add-to-part',
+                        partId: selectedPart.id,
+                        label: selectedPart.label,
+                      })
+                    }
+                    title="在当前放大视图中为该部位补采一个颜色"
+                  >
+                    <Plus size={12} />
+                    <span>补采到此部位</span>
+                  </button>
+                </>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  滚轮或双指缩放（50%–500%），拖动平移；点击任意色卡标签可查看该颜色已选作的部位与绑定图层。
+                </span>
+              )}
+            </footer>
+          </div>,
+          document.body,
+        )
+      : null;
 
   return (
     <>
@@ -185,22 +909,25 @@ export function ColorCardPanel({
             title="吸管点选色卡新建自定义部位（支持 Apple Pencil / 手指拖动放大镜）"
           >
             <Pipette size={13} />
-            <span>吸色</span>
+            <span>吸色新建</span>
           </button>
           <button
+            id="btn-card-fullscreen"
             type="button"
-            className="btn btn-icon-sm btn-ghost"
+            className="btn btn-sm btn-surface"
+            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
             disabled={!card}
-            onClick={() => setExpanded((v) => !v)}
-            title={expanded ? '收起色卡高度' : '放大色卡高度'}
+            onClick={openFullscreen}
+            title="全屏放大色卡，支持滚轮/双指缩放并在标点上直接显示用途标签"
           >
-            {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            <Maximize2 size={12} />
+            <span>全屏</span>
           </button>
         </div>
       </div>
 
       <div
-        className={`color-card-stage ${expanded ? 'expanded' : ''}`}
+        className="color-card-stage"
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -233,20 +960,14 @@ export function ColorCardPanel({
               点击或拖入 PNG 色卡图
             </strong>
             <span style={{ fontSize: 11.5 }}>
-              支持简笔画小人色卡，自动屏蔽备注字样与边框废色
+              支持简笔画小人色卡与带边框标注色块表，自动屏蔽备注字样与边框废色
             </span>
           </button>
         ) : (
           <>
-            {isPicking && (
+            {isPicking && !fullscreenOpen && (
               <div className="card-mode-banner">
-                <span>
-                  {eyedropperIntent.mode === 'pick-gradient-stop'
-                    ? '吸色模式：按住拖动取色，松手设为当前渐变节点颜色'
-                    : eyedropperIntent.mode === 'add-to-part'
-                      ? `补采模式：点选色卡添加颜色到「${eyedropperIntent.label}」`
-                      : '新建部位模式：按住色卡取色，松手新增部位'}
-                </span>
+                <span>{eyedropperBannerText}</span>
                 <button
                   type="button"
                   className="btn btn-icon-sm btn-ghost"
@@ -261,11 +982,15 @@ export function ColorCardPanel({
             <div
               ref={frameRef}
               className="card-image-frame"
-              style={{ cursor: isPicking ? 'crosshair' : 'default' }}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
+              style={{ cursor: isPicking ? 'crosshair' : 'zoom-in' }}
+              onDoubleClick={() => {
+                if (!isPicking) openFullscreen();
+              }}
+              onPointerDown={handleCompactPointerDown}
+              onPointerMove={handleCompactPointerMove}
+              onPointerUp={handleCompactPointerUp}
               onPointerCancel={() => setLoupe(null)}
+              title={isPicking ? undefined : '双击全屏放大查看色卡与用途标签'}
             >
               <img src={card.objectUrl} alt="色卡参考例图" draggable={false} />
 
@@ -283,11 +1008,13 @@ export function ColorCardPanel({
                     }}
                     title={`已屏蔽废色区域：${ig.reason}`}
                   >
-                    <span className="card-waste-tag">已屏蔽 · {ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色'}</span>
+                    <span className="card-waste-tag">
+                      已屏蔽 · {ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色'}
+                    </span>
                   </div>
                 ))}
 
-              {/* Numbered Recognized Part Pins */}
+              {/* Compact Numbered Pins (selected pin displays inline part caption) */}
               {showPins &&
                 !isPicking &&
                 parts.map((part, idx) => {
@@ -310,7 +1037,8 @@ export function ColorCardPanel({
                       }}
                       title={`${idx + 1}. ${part.label} (${mainHex})`}
                     >
-                      {idx + 1}
+                      <span>{idx + 1}</span>
+                      {isSel && <span className="card-pin-mini-caption">{part.label}</span>}
                     </button>
                   );
                 })}
@@ -337,8 +1065,8 @@ export function ColorCardPanel({
                   );
                 })}
 
-              {/* Magnified Pixel Eyedropper Loupe */}
-              {loupe && (
+              {/* Magnified Pixel Eyedropper Loupe (sidebar preview) */}
+              {!fullscreenOpen && loupe && (
                 <div
                   className="eyedropper-loupe"
                   style={{ left: loupe.localX, top: loupe.localY }}
@@ -370,20 +1098,12 @@ export function ColorCardPanel({
               >
                 <span>废色层 ({ignoredRegions.length})</span>
               </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() =>
-                  onSetEyedropperIntent({ mode: 'create-part' })
-                }
-                title="手动补采新增部位"
-              >
-                <PlusCircle size={12} />
-              </button>
             </div>
           </>
         )}
       </div>
+
+      {fullscreenModal}
     </>
   );
 }
