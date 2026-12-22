@@ -1172,7 +1172,10 @@ export function App() {
           ...prev,
           parts: prev.parts.map((p) => {
             if (p.id !== targetId) return p;
-            const nextColors = [...p.colors, added].sort((a, b) => a.lightness - b.lightness);
+            const hasCustomLabels = p.colors.some((c) => Boolean(c.label?.trim()));
+            const nextColors = hasCustomLabels
+              ? [...p.colors, added]
+              : [...p.colors, added].sort((a, b) => a.lightness - b.lightness);
             return { ...p, colors: nextColors };
           }),
         }));
@@ -1432,6 +1435,7 @@ export function App() {
             parts={parts}
             missingColors={missingColors}
             ignoredRegions={ignoredRegions}
+            globalNotes={globalNotes}
             psdLayers={layerStack.uiLayers}
             layerTags={layerTags}
             gradientMaps={gradientMaps}
@@ -1449,10 +1453,19 @@ export function App() {
               }
             }}
             onUpdatePart={handleUpdatePart}
+            onChangeGlobalNotes={(nextNotes) =>
+              history.applyEdit(
+                '编辑整体备注',
+                (prev) => ({ ...prev, globalNotes: nextNotes }),
+                { coalesceKey: 'global-notes', coalesceMs: 900 },
+              )
+            }
+            onDeletePart={handleDeletePart}
             onUpdateLayerTag={handleUpdateLayerTag}
             onCommitPinColorAdjustment={handleCommitPinColorAdjustment}
             onDeletePinColor={handleDeletePinColor}
             onPromoteMissingToPart={handlePromoteMissingToPart}
+            onRescueWasteRegion={handleRescueWasteRegion}
             onSampleComplete={handleCardSampleComplete}
             onImportCardFile={handleImportCardFile}
           />

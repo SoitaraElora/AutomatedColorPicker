@@ -343,6 +343,10 @@ export function clusterLabSamples(
   });
 }
 
+export interface LabeledSamplePoint extends NormalizedPoint {
+  readonly label?: string;
+}
+
 export interface SampleRegionOptions {
   readonly cardLayout?: 'chibi' | 'swatch-chart' | 'mixed';
   /** Uniform decorative border / text ink colors reported by VLM (e.g. coral circle outlines) */
@@ -361,15 +365,49 @@ function parseHexToLabList(hexes: readonly string[] | undefined): OkLabColor[] {
   return out;
 }
 
+function assignTonalRolesByLightness(
+  items: ReadonlyArray<LabSample & { readonly label?: string }>,
+): SampledColor[] {
+  if (items.length === 0) return [];
+  const rankedIndices = items
+    .map((item, origIdx) => ({ origIdx, L: item.lab.L }))
+    .sort((a, b) => a.L - b.L);
+  const roleByOrigIdx = new Map<number, SampledColor['role']>();
+  rankedIndices.forEach((entry, rank) => {
+    const role: SampledColor['role'] =
+      rankedIndices.length === 1
+        ? 'base'
+        : rank === 0
+          ? 'shadow'
+          : rank === rankedIndices.length - 1
+            ? 'highlight'
+            : 'base';
+    roleByOrigIdx.set(entry.origIdx, role);
+  });
+
+  return items.map((item, origIdx) => ({
+    hex: rgbToHex(item.r, item.g, item.b),
+    r: item.r,
+    g: item.g,
+    b: item.b,
+    lightness: item.lab.L,
+    point: { x: item.nx, y: item.ny },
+    weight: 1 / items.length,
+    role: roleByOrigIdx.get(origIdx) ?? 'base',
+    ...(item.label ? { label: item.label } : {}),
+  }));
+}
+
 /**
  * Extracts exact pixel colors from a VLM-provided region and sample points on the color card,
  * automatically ignoring background, ignored waste/text regions, decorative swatch borders,
- * and anti-aliased edge noise — while preserving intentional pure-white bordered swatches!
+ * and anti-aliased edge noise — while preserving intentional pure-white bordered swatches
+ * and exact per-point labels (e.g. 底色 / 阴影1 / 上 / 中 / 下 / 眼尾 / 眼角)!
  */
 export function sampleColorsFromRegion(
   imageData: ImageData,
   region: NormalizedRect,
-  samplePoints: readonly NormalizedPoint[],
+  samplePoints: readonly LabeledSamplePoint[],
   bg: BackgroundProfile,
   ignoredRegions: readonly IgnoredRegion[],
   aiFallbackHexes: readonly string[],
@@ -406,7 +444,7 @@ export function sampleColorsFromRegion(
   };
 
   const samples: LabSample[] = [];
-  const explicitPointSamples: LabSample[] = [];
+  const explicitPointSamples: Array<LabSample & { readonly label?: string }> = [];
 
   // 1. Always prioritize explicit sample points first (weighted 4x)
   for (const pt of samplePoints) {
@@ -421,13 +459,15 @@ export function sampleColorsFromRegion(
     // Skip accidental sample point landing right on a decorative swatch circle border
     if (isDecorativeWaste(lab)) continue;
 
-    const sampleItem: LabSample = {
+    const cleanLabel = pt.label?.trim() || undefined;
+    const sampleItem: LabSample & { readonly label?: string } = {
       r: patch.rgb.r,
       g: patch.rgb.g,
       b: patch.rgb.b,
       lab,
       nx: clamp01(pt.x),
       ny: clamp01(pt.y),
+      ...(cleanLabel ? { label: cleanLabel } : {}),
     };
     explicitPointSamples.push(sampleItem);
     for (let rep = 0; rep < 4; rep++) {
@@ -435,36 +475,35 @@ export function sampleColorsFromRegion(
     }
   }
 
-  // Fast, border-free exact path for labeled swatch charts:
-  // When VLM gives clean interior samplePoints for every circle/stripe, trust those exact PNG pixels
-  // directly so surrounding decorative circle outlines can NEVER contaminate the palette!
-  if (isSwatchChart && explicitPointSamples.length > 0) {
-    const deduped: LabSample[] = [];
+  const hasExplicitLabels = explicitPointSamples.some((p) => Boolean(p.label));
+
+  // Fast, border-free exact path for labeled swatch charts OR explicitly labeled samplePoints:
+  // Trust exact PNG pixels at each explicit point and preserve card order & per-swatch labels
+  // (e.g. 上 -> 中 -> 下, 底色 -> 阴影1 -> 阴影2, 眼尾 -> 眼角) without collapsing distinct pale cells!
+  if ((isSwatchChart || hasExplicitLabels) && explicitPointSamples.length > 0) {
+    const deduped: Array<LabSample & { readonly label?: string }> = [];
     for (const ptSample of explicitPointSamples) {
-      if (!deduped.some((existing) => okLabDistance(existing.lab, ptSample.lab) < 0.03)) {
+      const duplicate = deduped.some((existing) => {
+        const spatialDist = Math.hypot(existing.nx - ptSample.nx, existing.ny - ptSample.ny);
+        const colorDist = okLabDistance(existing.lab, ptSample.lab);
+        // On a swatch chart, two spatially distinct squares are NEVER duplicates even if both are pale!
+        if (spatialDist >= 0.035) return false;
+        return colorDist < 0.03;
+      });
+      if (!duplicate) {
         deduped.push(ptSample);
       }
     }
-    const expectedCount = Math.min(maxColors, Math.max(1, aiFallbackHexes.length));
-    if (deduped.length >= expectedCount) {
-      const sorted = deduped.slice(0, maxColors).sort((a, b) => a.lab.L - b.lab.L);
-      return sorted.map((item, idx) => ({
-        hex: rgbToHex(item.r, item.g, item.b),
-        r: item.r,
-        g: item.g,
-        b: item.b,
-        lightness: item.lab.L,
-        point: { x: item.nx, y: item.ny },
-        weight: 1 / sorted.length,
-        role:
-          sorted.length === 1
-            ? 'base'
-            : idx === 0
-              ? 'shadow'
-              : idx === sorted.length - 1
-                ? 'highlight'
-                : 'base',
-      }));
+    const effectiveLimit = Math.max(maxColors, explicitPointSamples.length);
+    const expectedCount = Math.min(effectiveLimit, Math.max(1, aiFallbackHexes.length));
+    if (deduped.length >= expectedCount || hasExplicitLabels) {
+      const chosen = deduped.slice(0, effectiveLimit);
+      // Preserve exact card order when labeled or on a swatch chart; otherwise sort dark -> light
+      if (isSwatchChart || hasExplicitLabels) {
+        return assignTonalRolesByLightness(chosen);
+      }
+      const sorted = [...chosen].sort((a, b) => a.lab.L - b.lab.L);
+      return assignTonalRolesByLightness(sorted);
     }
   }
 
@@ -566,6 +605,7 @@ export function sampleColorsFromRegion(
             point: { x: exp.nx, y: exp.ny },
             weight: 0.3,
             role: 'highlight',
+            ...(exp.label ? { label: exp.label } : {}),
           });
         }
       }
@@ -575,24 +615,32 @@ export function sampleColorsFromRegion(
 
   // Ultimate fallback: use AI-provided hexes so we never drop a part
   const fallback: SampledColor[] = [];
-  for (const hex of aiFallbackHexes.slice(0, maxColors)) {
+  for (let i = 0; i < Math.min(maxColors, aiFallbackHexes.length); i++) {
+    const hex = aiFallbackHexes[i];
     const rgb = hexToRgb(hex);
     const lab = rgbToOkLab(rgb.r, rgb.g, rgb.b);
+    const matchingPt = samplePoints[i] ?? samplePoints[0];
+    const cleanLabel = matchingPt?.label?.trim() || undefined;
     fallback.push({
       hex: rgbToHex(rgb.r, rgb.g, rgb.b),
       r: rgb.r,
       g: rgb.g,
       b: rgb.b,
       lightness: lab.L,
-      point: samplePoints[0] ?? {
-        x: clamp01(region.x + region.width / 2),
-        y: clamp01(region.y + region.height / 2),
-      },
+      point: matchingPt
+        ? { x: clamp01(matchingPt.x), y: clamp01(matchingPt.y) }
+        : {
+            x: clamp01(region.x + region.width / 2),
+            y: clamp01(region.y + region.height / 2),
+          },
       weight: 1 / Math.max(1, aiFallbackHexes.length),
       role: 'base',
+      ...(cleanLabel ? { label: cleanLabel } : {}),
     });
   }
-  return fallback.sort((a, b) => a.lightness - b.lightness);
+  return fallback.some((c) => Boolean(c.label))
+    ? fallback
+    : fallback.sort((a, b) => a.lightness - b.lightness);
 }
 
 /**

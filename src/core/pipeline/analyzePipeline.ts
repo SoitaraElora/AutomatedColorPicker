@@ -116,10 +116,29 @@ export function runColorCardAnalysisPipeline(
           };
         });
 
-        // When VLM succeeded, trust its semantic text filtering and only merge non-overlapping border banners
-        const localWaste = detectEdgeWasteRegions(input.imageData, bg).filter(
-          (lw) => lw.kind === 'border',
+        // Guard against local heuristic `waste_top_banner` falsely masking the top row of a
+        // swatch-chart (e.g. 头发 row!) or any region containing VLM-detected color parts!
+        const normalizedVlmPartRects = vlm.parts.map((vp) => normalizeRect(vp.region));
+        const allVlmPoints: NormalizedPoint[] = vlm.parts.flatMap((vp) =>
+          (vp.samplePoints ?? []).map((p) => ({ x: clamp01(p.x), y: clamp01(p.y) })),
         );
+        const overlapsAnyVlmPart = (box: NormalizedRect): boolean => {
+          if (normalizedVlmPartRects.some((pr) => rectsOverlapHeavily(pr, box))) return true;
+          return allVlmPoints.some(
+            (pt) =>
+              pt.x >= box.x &&
+              pt.x <= box.x + box.width &&
+              pt.y >= box.y &&
+              pt.y <= box.y + box.height,
+          );
+        };
+
+        const localWaste =
+          vlm.cardLayout === 'swatch-chart'
+            ? []
+            : detectEdgeWasteRegions(input.imageData, bg).filter(
+                (lw) => lw.kind === 'border' && !overlapsAnyVlmPart(lw.region),
+              );
         const mergedIgnored: IgnoredRegion[] = [...vlmIgnored];
         for (const lw of localWaste) {
           if (!mergedIgnored.some((ig) => rectsOverlapHeavily(ig.region, lw.region))) {
@@ -134,9 +153,10 @@ export function runColorCardAnalysisPipeline(
         // Ground-truth every VLM part against exact local PNG pixels
         const rawParts: ColorPart[] = vlm.parts.map((vp, idx) => {
           const region = normalizeRect(vp.region);
-          const samplePoints: NormalizedPoint[] = (vp.samplePoints ?? []).map((p) => ({
+          const samplePoints = (vp.samplePoints ?? []).map((p) => ({
             x: clamp01(p.x),
             y: clamp01(p.y),
+            ...(p.label?.trim() ? { label: p.label.trim() } : {}),
           }));
 
           const exactColors = sampleColorsFromRegion(
@@ -146,7 +166,7 @@ export function runColorCardAnalysisPipeline(
             bg,
             mergedIgnored,
             vp.aiColors ?? [],
-            4,
+            Math.max(4, samplePoints.length),
             {
               cardLayout: vlm.cardLayout,
               wasteColorHexes,

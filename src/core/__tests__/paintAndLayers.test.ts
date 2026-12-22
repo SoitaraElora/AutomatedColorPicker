@@ -1,6 +1,10 @@
 import { writePsdBuffer } from 'ag-psd';
 import { describe, expect, it } from 'vitest';
 import { blendRgbCpu } from '../../renderer/compositorCpu.ts';
+import { EMPTY_STUDIO_SNAPSHOT } from '../../state/useStudioHistory.ts';
+import { applyPartColorAdjustmentToSnapshot } from '../color/adjustColorSync.ts';
+import { resolveDotDisplayLabel } from '../color/dotLabels.ts';
+import { detectBackgroundProfile, sampleColorsFromRegion } from '../color/sampler.ts';
 import { applyFloodFillToRgba } from '../paint/floodFill.ts';
 import { replayLayerPaintOps } from '../paint/paintEngine.ts';
 import type { CustomLayerSpec, FillPaintOp, StrokePaintOp } from '../paint/paintTypes.ts';
@@ -17,7 +21,7 @@ import {
   resolveEffectiveLayerStack,
 } from '../psd/layerStack.ts';
 import { exportBakedPsdBufferCore, parsePsdBufferCore } from '../psd/psdCore.ts';
-import type { PsdDocumentModel } from '../types.ts';
+import type { ColorPart, PsdDocumentModel } from '../types.ts';
 import { buildVisionSystemPrompt } from '../vision/prompt.ts';
 import { buildGeminiGenerationConfig } from '../vision/vlmClient.ts';
 
@@ -430,14 +434,159 @@ describe('Gemini Helium API Compliance & Compact Multi-Card Prompt', () => {
     expect(legacy).not.toHaveProperty('thinkingConfig');
   });
 
-  it('keeps the multi-layout system prompt compact while preserving above/below label disambiguation & remark rules', () => {
+  it('keeps the multi-layout system prompt compact while preserving above/below label disambiguation & open per-dot labels', () => {
     const prompt = buildVisionSystemPrompt();
-    // Compact token budget (< 2000 chars vs legacy verbose prompts)
-    expect(prompt.length).toBeLessThan(2000);
+    // Compact token budget (< 2200 chars)
+    expect(prompt.length).toBeLessThan(2200);
     expect(prompt).toContain('正上方');
     expect(prompt).toContain('正下方');
     expect(prompt).toContain('最小视觉间距');
     expect(prompt).toContain('单块多色');
+    expect(prompt).toContain('不限死固定选项');
+    expect(prompt).toContain('严禁强行套「主色/亮/暗」');
     expect(prompt).toContain('globalNotes');
+  });
+});
+
+describe('Open Sub-Parts & Per-Swatch Free-Text Labels (no hardcoded 主色/亮/暗)', () => {
+  it('preserves exact card order and per-point labels (上/中/下) on a swatch-chart even for pale adjacent squares', () => {
+    // Construct a 120x40 white card with 3 distinct pale eye squares from left -> right:
+    // 上 (#B8C3F0), 中 (#CBE2F8), 下 (#E8ECFB)
+    const w = 120;
+    const h = 40;
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+    }
+    const fillRect = (x0: number, x1: number, r: number, g: number, b: number) => {
+      for (let y = 10; y < 30; y++) {
+        for (let x = x0; x < x1; x++) {
+          const off = (y * w + x) * 4;
+          data[off] = r;
+          data[off + 1] = g;
+          data[off + 2] = b;
+          data[off + 3] = 255;
+        }
+      }
+    };
+    fillRect(10, 35, 0xb8, 0xc3, 0xf0); // 上
+    fillRect(45, 70, 0xcb, 0xe2, 0xf8); // 中
+    fillRect(80, 105, 0xe8, 0xec, 0xfb); // 下
+
+    const img = { width: w, height: h, data } as unknown as ImageData;
+    const bg = detectBackgroundProfile(img);
+    const sampled = sampleColorsFromRegion(
+      img,
+      { x: 0.05, y: 0.1, width: 0.9, height: 0.8 },
+      [
+        { x: 22 / w, y: 20 / h, label: '上' },
+        { x: 57 / w, y: 20 / h, label: '中' },
+        { x: 92 / w, y: 20 / h, label: '下' },
+      ],
+      bg,
+      [],
+      ['#B8C3F0', '#CBE2F8', '#E8ECFB'],
+      4,
+      { cardLayout: 'swatch-chart' },
+    );
+
+    expect(sampled).toHaveLength(3);
+    expect(sampled.map((c) => c.label)).toEqual(['上', '中', '下']);
+    expect(sampled.map((c) => c.hex)).toEqual(['#B8C3F0', '#CBE2F8', '#E8ECFB']);
+  });
+
+  it('infers contextual dot labels cleanly (从上到下, 底色+阴影, 眼尾 and 眼角) without hardcoding 亮部/暗部', () => {
+    const dummyColor = {
+      hex: '#AABBCC',
+      r: 170,
+      g: 187,
+      b: 204,
+      lightness: 0.7,
+      weight: 0.33,
+      role: 'base' as const,
+    };
+
+    // 1. Explicit c.label always wins
+    expect(
+      resolveDotDisplayLabel(
+        { label: '眼睛1', subPart: '从上到下', notes: '', colors: [] },
+        { ...dummyColor, label: '上眼睑' },
+        0,
+        3,
+      ),
+    ).toBe('上眼睑');
+
+    // 2. Smart contextual fallback for 从上到下
+    const eyePart = { label: '眼睛1', subPart: '从上到下', notes: '从上到下', colors: [] };
+    expect([0, 1, 2].map((i) => resolveDotDisplayLabel(eyePart, dummyColor, i, 3))).toEqual([
+      '上',
+      '中',
+      '下',
+    ]);
+
+    // 3. Smart contextual fallback for 底色+阴影1+阴影2
+    const hairPart = { label: '头发', subPart: '底色与阴影', notes: '底色+阴影1+阴影2', colors: [] };
+    expect([0, 1, 2].map((i) => resolveDotDisplayLabel(hairPart, dummyColor, i, 3))).toEqual([
+      '底色',
+      '阴影1',
+      '阴影2',
+    ]);
+
+    // 4. Smart split fallback for 眼尾 and 眼角
+    const cornerPart = { label: '眼尾 and 眼角', subPart: '眼尾与眼角', notes: '', colors: [] };
+    expect([0, 1].map((i) => resolveDotDisplayLabel(cornerPart, dummyColor, i, 2))).toEqual([
+      '眼尾',
+      '眼角',
+    ]);
+
+    // 5. Generic fallback uses neutral 色1/色2 (never forced 暗部/亮部)
+    const plainPart = { label: '挑染', subPart: '挑染', notes: '', colors: [] };
+    expect([0, 1].map((i) => resolveDotDisplayLabel(plainPart, dummyColor, i, 2))).toEqual([
+      '色1',
+      '色2',
+    ]);
+  });
+
+  it('keeps custom dot labels and semantic order intact when drag-adjusting a pin', () => {
+    const eyePart: ColorPart = {
+      id: 'p_eye',
+      category: 'body',
+      subPart: '眼睛(从上到下)',
+      label: '眼睛1',
+      notes: '从上到下',
+      region: { x: 0.08, y: 0.25, width: 0.28, height: 0.1 },
+      anchor: { x: 0.2, y: 0.3 },
+      colors: [
+        { hex: '#E8ECFB', r: 232, g: 236, b: 251, lightness: 0.94, point: { x: 0.12, y: 0.3 }, weight: 0.33, role: 'highlight', label: '上' },
+        { hex: '#CBE2F8', r: 203, g: 226, b: 248, lightness: 0.89, point: { x: 0.2, y: 0.3 }, weight: 0.33, role: 'base', label: '中' },
+        { hex: '#B8C3F0', r: 184, g: 195, b: 240, lightness: 0.81, point: { x: 0.28, y: 0.3 }, weight: 0.33, role: 'shadow', label: '下' },
+      ],
+      mappedLayerIds: [],
+      confidence: 0.96,
+      source: 'vlm',
+    };
+
+    const { nextSnapshot } = applyPartColorAdjustmentToSnapshot(
+      { ...EMPTY_STUDIO_SNAPSHOT, parts: [eyePart] },
+      {
+        partId: 'p_eye',
+        colorIndex: 1, // drag the middle ("中") dot to a much darker blue!
+        oldHex: '#CBE2F8',
+        nextPoint: { x: 0.21, y: 0.31 },
+        nextHex: '#223366',
+        nextRgb: { r: 34, g: 51, b: 102 },
+        nextLightness: 0.32,
+      },
+      [],
+      false,
+    );
+
+    const updated = nextSnapshot.parts[0];
+    // Order stays 上 -> 中 -> 下 even though 中 became darker than 下!
+    expect(updated.colors.map((c) => c.label)).toEqual(['上', '中', '下']);
+    expect(updated.colors[1].hex).toBe('#223366');
   });
 });

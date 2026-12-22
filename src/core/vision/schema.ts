@@ -4,6 +4,7 @@ import { PART_CATEGORIES } from '../types.ts';
 export const VlmPointSchema = Schema.Struct({
   x: Schema.Number,
   y: Schema.Number,
+  label: Schema.optionalKey(Schema.String),
 });
 
 export const VlmRegionSchema = Schema.Struct({

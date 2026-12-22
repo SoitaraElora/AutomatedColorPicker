@@ -1,10 +1,14 @@
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   Eye,
   EyeOff,
+  Focus,
   Maximize2,
+  PanelRightClose,
+  PanelRightOpen,
   Pipette,
   Plus,
   RotateCcw,
@@ -29,6 +33,7 @@ import {
   type PinColorAdjustmentInput,
   type PinColorDeletionInput,
 } from '../../core/color/adjustColorSync.ts';
+import { getColorDotKey, resolveDotDisplayLabel } from '../../core/color/dotLabels.ts';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
 import { formatLayerNameWithPurpose } from '../../core/psd/layerSemantics.ts';
@@ -44,6 +49,7 @@ import {
   type NormalizedPoint,
   type PartCategory,
   type PsdLayerNode,
+  type SampledColor,
 } from '../../core/types.ts';
 import type { EditOptions } from '../../state/useStudioHistory.ts';
 import { LayerPurposeEditor } from './LayerPurposeEditor.tsx';
@@ -59,6 +65,7 @@ interface ColorCardPanelProps {
   readonly parts: readonly ColorPart[];
   readonly missingColors: readonly MissingColorCluster[];
   readonly ignoredRegions: readonly IgnoredRegion[];
+  readonly globalNotes?: string;
   readonly psdLayers: readonly PsdLayerNode[];
   readonly layerTags: Record<string, LayerSemanticTag>;
   readonly gradientMaps: Record<string, GradientMapConfig>;
@@ -75,10 +82,13 @@ interface ColorCardPanelProps {
     label: string,
     options?: EditOptions,
   ) => void;
+  readonly onChangeGlobalNotes?: (notes: string) => void;
+  readonly onDeletePart?: (partId: string) => void;
   readonly onUpdateLayerTag: (layerId: string, next: LayerSemanticTag | null) => void;
   readonly onCommitPinColorAdjustment: (adjustment: PinColorAdjustmentInput) => void;
   readonly onDeletePinColor: (deletion: PinColorDeletionInput) => void;
   readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
+  readonly onRescueWasteRegion?: (region: IgnoredRegion) => void;
   readonly onSampleComplete: (
     point: NormalizedPoint,
     hex: string,
@@ -98,6 +108,7 @@ interface LoupeState {
 
 interface ResolvedColorMarker {
   readonly key: string;
+  readonly dotKey: string;
   readonly partId: string;
   readonly partIndex: number;
   readonly colorIndex: number;
@@ -140,9 +151,9 @@ function resolveMappedLayerText(
 }
 
 /**
- * Expands each recognized ColorPart into 1 or more spatially distinct color markers
- * (keeping each marker's exact `colorIndex` in `part.colors`) so multi-circle swatch parts
- * display a clear, long-press-draggable label on EVERY sampled color spot in fullscreen view.
+ * Expands each recognized ColorPart into spatially distinct color markers
+ * (keeping each marker's exact `colorIndex` and free-text `c.label`) so multi-swatch parts
+ * display accurate labels and can be toggled individually via the fullscreen eye inspector.
  */
 function buildColorMarkers(
   parts: readonly ColorPart[],
@@ -159,37 +170,39 @@ function buildColorMarkers(
 
     const distinctPoints: Array<{
       readonly colorIndex: number;
+      readonly color: SampledColor;
       readonly point: NormalizedPoint;
       readonly hex: string;
-      readonly lightness: number;
     }> = [];
 
     part.colors.forEach((c, colorIndex) => {
       if (!c.point) return;
       const tooClose = distinctPoints.some(
         (existing) =>
-          Math.hypot(existing.point.x - c.point!.x, existing.point.y - c.point!.y) < 0.036,
+          Math.hypot(existing.point.x - c.point!.x, existing.point.y - c.point!.y) < 0.015,
       );
       if (!tooClose) {
         distinctPoints.push({
           colorIndex,
+          color: c,
           point: c.point,
           hex: c.hex,
-          lightness: c.lightness,
         });
       }
     });
 
     if (distinctPoints.length === 0) {
       const midIdx = Math.floor(part.colors.length / 2);
-      const mainHex = part.colors[midIdx]?.hex ?? '#888888';
+      const mainColor = part.colors[midIdx];
+      const mainHex = mainColor?.hex ?? '#888888';
       markers.push({
         key: `${part.id}_anchor`,
+        dotKey: getColorDotKey(part.id, midIdx),
         partId: part.id,
         partIndex,
         colorIndex: midIdx,
         label: part.label,
-        roleText: null,
+        roleText: mainColor?.label?.trim() || null,
         targetLayerText,
         hex: mainHex,
         point: part.anchor,
@@ -199,13 +212,15 @@ function buildColorMarkers(
 
     if (distinctPoints.length === 1) {
       const only = distinctPoints[0];
+      const explicitLabel = only.color.label?.trim();
       markers.push({
         key: `${part.id}_c${only.colorIndex}`,
+        dotKey: getColorDotKey(part.id, only.colorIndex),
         partId: part.id,
         partIndex,
         colorIndex: only.colorIndex,
         label: part.label,
-        roleText: null,
+        roleText: explicitLabel && explicitLabel !== part.label ? explicitLabel : null,
         targetLayerText,
         hex: only.hex,
         point: only.point,
@@ -213,27 +228,27 @@ function buildColorMarkers(
       return;
     }
 
-    // Multiple spatially distinct sampled colors for this part: label shade role on each spot
-    const sorted = [...distinctPoints].sort((a, b) => a.lightness - b.lightness);
-    sorted.forEach((item, cIdx) => {
-      const roleText =
-        sorted.length === 2
-          ? cIdx === 0
-            ? '暗部'
-            : '主/亮色'
-          : cIdx === 0
-            ? '暗部'
-            : cIdx === sorted.length - 1
-              ? '亮部'
-              : '主色';
+    // Multiple spatially distinct sampled colors: keep natural/spatial order (left-to-right if unlabeled)
+    const hasAnyExplicitLabel = distinctPoints.some((item) => Boolean(item.color.label?.trim()));
+    const ordered = hasAnyExplicitLabel
+      ? distinctPoints
+      : [...distinctPoints].sort((a, b) =>
+          Math.abs(a.point.y - b.point.y) > 0.04
+            ? a.point.y - b.point.y
+            : a.point.x - b.point.x,
+        );
+
+    ordered.forEach((item, slotIdx) => {
+      const roleText = resolveDotDisplayLabel(part, item.color, slotIdx, ordered.length);
       markers.push({
         key: `${part.id}_c${item.colorIndex}`,
+        dotKey: getColorDotKey(part.id, item.colorIndex),
         partId: part.id,
         partIndex,
         colorIndex: item.colorIndex,
         label: part.label,
         roleText,
-        targetLayerText: cIdx === Math.floor(sorted.length / 2) ? targetLayerText : null,
+        targetLayerText: slotIdx === 0 ? targetLayerText : null,
         hex: item.hex,
         point: item.point,
       });
@@ -248,6 +263,7 @@ export function ColorCardPanel({
   parts,
   missingColors,
   ignoredRegions,
+  globalNotes = '',
   psdLayers,
   layerTags,
   gradientMaps,
@@ -259,17 +275,25 @@ export function ColorCardPanel({
   onSetEyedropperIntent,
   onSelectPart,
   onUpdatePart,
+  onChangeGlobalNotes,
+  onDeletePart,
   onUpdateLayerTag,
   onCommitPinColorAdjustment,
   onDeletePinColor,
   onPromoteMissingToPart,
+  onRescueWasteRegion,
   onSampleComplete,
   onImportCardFile,
 }: ColorCardPanelProps) {
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const [fsSidebarOpen, setFsSidebarOpen] = useState(true);
   const [showPins, setShowPins] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showWaste, setShowWaste] = useState(true);
+  const [hiddenDotKeys, setHiddenDotKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [hiddenMissingIds, setHiddenMissingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [hiddenWasteIds, setHiddenWasteIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [focusedDotKey, setFocusedDotKey] = useState<string | null>(null);
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
   const [pendingAdjust, setPendingAdjust] = useState<PendingPinAdjustment | null>(null);
   const [isOverTrash, setIsOverTrash] = useState(false);
@@ -311,6 +335,150 @@ export function ColorCardPanel({
   const boundLayer = boundLayerId ? psdLayers.find((l) => l.id === boundLayerId) ?? null : null;
   const editingFsLayer =
     editingFsLayerId && boundLayer && editingFsLayerId === boundLayer.id ? boundLayer : null;
+
+  // Per-dot, per-part, per-missing, and per-waste visibility helpers
+  const isDotVisible = (dotKey: string): boolean => showPins && !hiddenDotKeys.has(dotKey);
+
+  const getPartDotKeys = (part: ColorPart): string[] => {
+    if (part.colors.length === 0) return [getColorDotKey(part.id, 0)];
+    return part.colors.map((_, idx) => getColorDotKey(part.id, idx));
+  };
+
+  const isPartAnyDotVisible = (part: ColorPart): boolean =>
+    showPins && getPartDotKeys(part).some((k) => !hiddenDotKeys.has(k));
+
+  const visibleMarkersCount = showPins
+    ? markers.filter((m) => !hiddenDotKeys.has(m.dotKey)).length
+    : 0;
+
+  const isAllDotsVisible =
+    showPins &&
+    markers.every((m) => !hiddenDotKeys.has(m.dotKey)) &&
+    missingColors.every((mc) => !hiddenMissingIds.has(mc.id));
+
+  const handleShowAllPins = () => {
+    setShowPins(true);
+    setHiddenDotKeys(new Set());
+    setHiddenMissingIds(new Set());
+  };
+
+  const handleHideAllPins = () => {
+    setShowPins(false);
+  };
+
+  const toggleDotVisibility = (partId: string, colorIndex: number) => {
+    const targetKey = getColorDotKey(partId, colorIndex);
+    if (!showPins) {
+      // Coming from "全部隐藏": reveal just this single dot cleanly!
+      const nextHidden = new Set<string>();
+      for (const m of markers) {
+        if (m.dotKey !== targetKey) nextHidden.add(m.dotKey);
+      }
+      setShowPins(true);
+      setHiddenDotKeys(nextHidden);
+      return;
+    }
+    setHiddenDotKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(targetKey)) {
+        next.delete(targetKey);
+      } else {
+        next.add(targetKey);
+      }
+      return next;
+    });
+  };
+
+  const togglePartVisibility = (part: ColorPart) => {
+    const keys = getPartDotKeys(part);
+    const currentlyVisible = isPartAnyDotVisible(part);
+    if (!showPins) {
+      // Coming from "全部隐藏": reveal just this part!
+      const partKeySet = new Set(keys);
+      const nextHidden = new Set<string>();
+      for (const m of markers) {
+        if (!partKeySet.has(m.dotKey)) nextHidden.add(m.dotKey);
+      }
+      setShowPins(true);
+      setHiddenDotKeys(nextHidden);
+      return;
+    }
+    setHiddenDotKeys((prev) => {
+      const next = new Set(prev);
+      if (currentlyVisible) {
+        for (const k of keys) next.add(k);
+      } else {
+        for (const k of keys) next.delete(k);
+      }
+      return next;
+    });
+  };
+
+  const soloPartVisibility = (part: ColorPart) => {
+    const partKeySet = new Set(getPartDotKeys(part));
+    const otherKeys = markers
+      .map((m) => m.dotKey)
+      .filter((k) => !partKeySet.has(k));
+    const alreadySoloed =
+      showPins &&
+      otherKeys.length > 0 &&
+      otherKeys.every((k) => hiddenDotKeys.has(k)) &&
+      [...partKeySet].some((k) => !hiddenDotKeys.has(k));
+
+    if (alreadySoloed) {
+      handleShowAllPins();
+      return;
+    }
+    setShowPins(true);
+    setHiddenDotKeys(new Set(otherKeys));
+    setHiddenMissingIds(new Set(missingColors.map((mc) => mc.id)));
+    onSelectPart(part.id);
+  };
+
+  const toggleMissingVisibility = (missingId: string) => {
+    if (!showPins) {
+      setShowPins(true);
+      setHiddenDotKeys(new Set(markers.map((m) => m.dotKey)));
+      setHiddenMissingIds(new Set(missingColors.filter((m) => m.id !== missingId).map((m) => m.id)));
+      return;
+    }
+    setHiddenMissingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(missingId)) next.delete(missingId);
+      else next.add(missingId);
+      return next;
+    });
+  };
+
+  const toggleWasteItemVisibility = (wasteId: string) => {
+    if (!showWaste) {
+      setShowWaste(true);
+      setHiddenWasteIds(new Set(ignoredRegions.filter((ig) => ig.id !== wasteId).map((ig) => ig.id)));
+      return;
+    }
+    setHiddenWasteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(wasteId)) next.delete(wasteId);
+      else next.add(wasteId);
+      return next;
+    });
+  };
+
+  const handleUpdateDotLabel = (part: ColorPart, colorIndex: number, nextLabel: string) => {
+    const trimmed = nextLabel;
+    const nextColors = part.colors.map((c, idx) =>
+      idx === colorIndex
+        ? {
+            ...c,
+            label: trimmed.length > 0 ? trimmed : undefined,
+          }
+        : c,
+    );
+    onUpdatePart(part.id, { colors: nextColors }, `修改「${part.label}」色点标签`, {
+      coalesceKey: `dot-label:${part.id}:${colorIndex}`,
+      coalesceMs: 900,
+    });
+  };
 
   const affectedLayerCount = pendingAdjust
     ? countLayersUsingPartColor(gradientMaps, pendingAdjust.partId, pendingAdjust.originalHex)
@@ -862,7 +1030,7 @@ export function ColorCardPanel({
             aria-modal="true"
             aria-label="色卡全屏检视与标点识别"
           >
-            {/* Fullscreen Top Toolbar */}
+            {/* Fullscreen Top Toolbar (Clean: Zoom + Eyedropper + Sidebar Toggle + Close) */}
             <header className="card-fs-header">
               <div className="card-fs-group">
                 <strong style={{ fontSize: 13.5, color: 'var(--ink-primary)' }}>
@@ -920,47 +1088,6 @@ export function ColorCardPanel({
                 <span className="toolbar-divider" />
 
                 <button
-                  id="btn-fs-toggle-labels"
-                  type="button"
-                  className={`btn btn-sm ${showLabels && showPins ? 'btn-active' : 'btn-surface'}`}
-                  onClick={() => {
-                    if (!showPins) {
-                      setShowPins(true);
-                      setShowLabels(true);
-                    } else {
-                      setShowLabels((v) => !v);
-                    }
-                  }}
-                  title="在标点上直接显示该颜色被选作的部位与绑定图层"
-                >
-                  <Tag size={12} />
-                  <span>用途标签</span>
-                </button>
-
-                <button
-                  id="btn-fs-toggle-pins"
-                  type="button"
-                  className={`btn btn-sm ${showPins ? 'btn-active' : 'btn-surface'}`}
-                  onClick={() => setShowPins((v) => !v)}
-                  title="显示/隐藏全部颜色标点"
-                >
-                  {showPins ? <Eye size={12} /> : <EyeOff size={12} />}
-                  <span>标点</span>
-                </button>
-
-                <button
-                  id="btn-fs-toggle-waste"
-                  type="button"
-                  className={`btn btn-sm ${showWaste ? 'btn-active' : 'btn-surface'}`}
-                  onClick={() => setShowWaste((v) => !v)}
-                  title="显示/隐藏已屏蔽的废色/文字/水印区"
-                >
-                  <span>废色层 ({ignoredRegions.length})</span>
-                </button>
-
-                <span className="toolbar-divider" />
-
-                <button
                   id="btn-fs-eyedropper"
                   type="button"
                   className={`btn btn-sm ${eyedropperIntent.mode === 'create-part' ? 'btn-accent' : 'btn-surface'}`}
@@ -981,6 +1108,16 @@ export function ColorCardPanel({
 
               <div className="card-fs-group">
                 <button
+                  id="btn-fs-toggle-sidebar"
+                  type="button"
+                  className={`btn btn-sm ${fsSidebarOpen ? 'btn-active' : 'btn-surface'}`}
+                  onClick={() => setFsSidebarOpen((v) => !v)}
+                  title={fsSidebarOpen ? '收起右侧色点与用途栏' : '展开右侧色点与用途栏'}
+                >
+                  {fsSidebarOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+                  <span>色点栏</span>
+                </button>
+                <button
                   id="btn-close-card-fullscreen"
                   type="button"
                   className="btn btn-sm btn-surface"
@@ -993,413 +1130,857 @@ export function ColorCardPanel({
               </div>
             </header>
 
-            {/* Fullscreen Zoom & Pan Canvas Stage */}
-            <div
-              ref={fsViewportRef}
-              className={`card-fs-viewport ${isPicking ? 'picking' : isDraggingPan ? 'dragging' : ''}`}
-              onPointerDown={handleFsPointerDown}
-              onPointerMove={handleFsPointerMove}
-              onPointerUp={handleFsPointerUp}
-              onPointerCancel={handleFsPointerUp}
-            >
-              {isPicking && (
-                <div className="card-mode-banner" style={{ maxWidth: 680, margin: '0 auto' }}>
-                  <span>{eyedropperBannerText}</span>
-                  <button
-                    type="button"
-                    className="btn btn-icon-sm btn-ghost"
-                    onClick={() => onSetEyedropperIntent({ mode: 'idle' })}
-                    title="退出吸色"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              )}
-
+            {/* Fullscreen 2-Column Body: Zoomable Card Stage (Left) + Layer-Style Swatch Inspector (Right) */}
+            <div className="card-fs-body">
               <div
-                ref={fsFrameRef}
-                className="card-fs-canvas-wrap"
-                style={
-                  {
-                    transform: `translate3d(${fsPan.x}px, ${fsPan.y}px, 0) scale(${fsZoom})`,
-                    '--card-zoom': fsZoom,
-                  } as CSSProperties
-                }
+                ref={fsViewportRef}
+                className={`card-fs-viewport ${isPicking ? 'picking' : isDraggingPan ? 'dragging' : ''}`}
+                onPointerDown={handleFsPointerDown}
+                onPointerMove={handleFsPointerMove}
+                onPointerUp={handleFsPointerUp}
+                onPointerCancel={handleFsPointerUp}
               >
-                <img src={card.objectUrl} alt="色卡全屏参考图" draggable={false} />
-
-                {/* Ignored Waste / Text / Watermark Overlays */}
-                {showWaste &&
-                  ignoredRegions.map((ig) => (
-                    <div
-                      key={ig.id}
-                      className="card-waste-box"
-                      style={{
-                        left: `${ig.region.x * 100}%`,
-                        top: `${ig.region.y * 100}%`,
-                        width: `${ig.region.width * 100}%`,
-                        height: `${ig.region.height * 100}%`,
-                      }}
-                      title={`已屏蔽废色区域：${ig.reason}`}
+                {isPicking && (
+                  <div className="card-mode-banner" style={{ maxWidth: 680, margin: '0 auto' }}>
+                    <span>{eyedropperBannerText}</span>
+                    <button
+                      type="button"
+                      className="btn btn-icon-sm btn-ghost"
+                      onClick={() => onSetEyedropperIntent({ mode: 'idle' })}
+                      title="退出吸色"
                     >
-                      <span className="card-waste-tag">
-                        已屏蔽 ·{' '}
-                        {ig.reason ||
-                          (ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色')}
-                      </span>
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  ref={fsFrameRef}
+                  className="card-fs-canvas-wrap"
+                  style={
+                    {
+                      transform: `translate3d(${fsPan.x}px, ${fsPan.y}px, 0) scale(${fsZoom})`,
+                      '--card-zoom': fsZoom,
+                    } as CSSProperties
+                  }
+                >
+                  <img src={card.objectUrl} alt="色卡全屏参考图" draggable={false} />
+
+                  {/* Ignored Waste / Text / Watermark Overlays (respects both global & per-item eye toggles) */}
+                  {showWaste &&
+                    ignoredRegions
+                      .filter((ig) => !hiddenWasteIds.has(ig.id))
+                      .map((ig) => (
+                        <div
+                          key={ig.id}
+                          className="card-waste-box"
+                          style={{
+                            left: `${ig.region.x * 100}%`,
+                            top: `${ig.region.y * 100}%`,
+                            width: `${ig.region.width * 100}%`,
+                            height: `${ig.region.height * 100}%`,
+                          }}
+                          title={`已屏蔽废色区域：${ig.reason}`}
+                        >
+                          <span className="card-waste-tag">
+                            已屏蔽 ·{' '}
+                            {ig.reason ||
+                              (ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色')}
+                          </span>
+                        </div>
+                      ))}
+
+                  {/* Fullscreen Long-Press-Draggable Labeled Color Markers (filtered by per-dot eye toggles) */}
+                  {showPins &&
+                    !isPicking &&
+                    markers
+                      .filter((m) => !hiddenDotKeys.has(m.dotKey))
+                      .map((m) => {
+                        const isAdjustingThis =
+                          pendingAdjust !== null &&
+                          pendingAdjust.partId === m.partId &&
+                          pendingAdjust.colorIndex === m.colorIndex;
+                        const displayPoint = isAdjustingThis ? pendingAdjust.nextPoint : m.point;
+                        const displayHex = isAdjustingThis ? pendingAdjust.nextHex : m.hex;
+                        const isSel = m.partId === selectedPartId;
+                        const isFocusedDot = m.dotKey === focusedDotKey;
+
+                        const pinTarget = {
+                          partId: m.partId,
+                          partIndex: m.partIndex,
+                          partLabel: m.label,
+                          colorIndex: m.colorIndex,
+                          originalPoint: m.point,
+                          originalHex: m.hex,
+                        };
+
+                        if (!showLabels) {
+                          return (
+                            <button
+                              key={m.key}
+                              type="button"
+                              data-fs-marker-key={m.dotKey}
+                              className={`card-pin ${isSel ? 'selected' : ''} ${isFocusedDot ? 'focused-dot' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
+                              style={{
+                                left: `${displayPoint.x * 100}%`,
+                                top: `${displayPoint.y * 100}%`,
+                                backgroundColor: displayHex,
+                                color: getContrastInk(displayHex),
+                              }}
+                              onContextMenu={(e) => e.preventDefault()}
+                              onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (suppressNextClickRef.current) return;
+                                setFocusedDotKey(m.dotKey);
+                                onSelectPart(m.partId);
+                              }}
+                              title={`${m.partIndex}. ${m.label}${m.roleText ? ` · ${m.roleText}` : ''} (${displayHex}) — 长按拖动调整取色`}
+                            >
+                              {m.partIndex}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <button
+                            key={m.key}
+                            type="button"
+                            data-fs-marker-key={m.dotKey}
+                            className={`card-label-pin ${isSel ? 'selected' : ''} ${isFocusedDot ? 'focused-dot' : ''} ${displayPoint.x > 0.72 ? 'flip-left' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
+                            style={{
+                              left: `${displayPoint.x * 100}%`,
+                              top: `${displayPoint.y * 100}%`,
+                            }}
+                            onContextMenu={(e) => e.preventDefault()}
+                            onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (suppressNextClickRef.current) return;
+                              setFocusedDotKey(m.dotKey);
+                              onSelectPart(m.partId);
+                            }}
+                            title={`${m.partIndex}. ${m.label}${m.roleText ? `（${m.roleText}）` : ''} · ${displayHex}（长按拖动圆圈调整颜色）`}
+                          >
+                            <span
+                              className="card-label-pin-dot"
+                              style={{
+                                backgroundColor: displayHex,
+                                color: getContrastInk(displayHex),
+                              }}
+                            >
+                              {m.partIndex}
+                            </span>
+                            <span className="card-label-pin-text">{m.label}</span>
+                            {m.roleText && (
+                              <span className="card-label-pin-role">{m.roleText}</span>
+                            )}
+                            {m.targetLayerText && (
+                              <span className="card-label-pin-target">→ {m.targetLayerText}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+
+                  {/* Fullscreen Missing Color Callout Pills (respects individual eye toggle) */}
+                  {showPins &&
+                    !isPicking &&
+                    missingColors
+                      .filter((mc) => !hiddenMissingIds.has(mc.id))
+                      .map((mc) => {
+                        const isHi = mc.id === highlightedMissingId;
+                        return (
+                          <button
+                            key={mc.id}
+                            type="button"
+                            data-fs-missing-id={mc.id}
+                            className={`card-label-pin missing ${isHi ? 'selected' : ''} ${mc.anchor.x > 0.72 ? 'flip-left' : ''}`}
+                            style={{
+                              left: `${mc.anchor.x * 100}%`,
+                              top: `${mc.anchor.y * 100}%`,
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPromoteMissingToPart?.(mc);
+                            }}
+                            title={`疑似遗漏色：${mc.suggestedLabel} (${mc.hex}) — 点击直接收录为正式部位`}
+                          >
+                            <span
+                              className="card-label-pin-dot"
+                              style={{
+                                backgroundColor: mc.hex,
+                                color: getContrastInk(mc.hex),
+                              }}
+                            >
+                              !
+                            </span>
+                            <span className="card-label-pin-text">
+                              疑似遗漏 · {mc.suggestedLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                </div>
+
+                {/* Crisp Untransformed Magnified Eyedropper Loupe inside Fullscreen */}
+                {loupe && (
+                  <div
+                    className="eyedropper-loupe"
+                    style={{ left: loupe.localX, top: loupe.localY }}
+                  >
+                    <div className="loupe-ring" style={{ borderColor: loupe.hex }}>
+                      <canvas ref={loupeCanvasRef} width={11} height={11} />
+                      <div className="loupe-crosshair" />
                     </div>
-                  ))}
+                    <div className="loupe-hex">{loupe.hex}</div>
+                  </div>
+                )}
 
-                {/* Fullscreen Long-Press-Draggable Labeled Color Markers */}
-                {showPins &&
-                  !isPicking &&
-                  markers.map((m) => {
-                    const isAdjustingThis =
-                      pendingAdjust !== null &&
-                      pendingAdjust.partId === m.partId &&
-                      pendingAdjust.colorIndex === m.colorIndex;
-                    const displayPoint = isAdjustingThis ? pendingAdjust.nextPoint : m.point;
-                    const displayHex = isAdjustingThis ? pendingAdjust.nextHex : m.hex;
-                    const isSel = m.partId === selectedPartId;
+                {/* Floating Trash Drop Zone visible while dragging a color pin in fullscreen */}
+                {pendingAdjust?.isDragging && (
+                  <div
+                    ref={trashZoneRef}
+                    id="card-fs-trash-zone"
+                    className={`card-fs-trash-zone ${isOverTrash ? 'armed' : ''}`}
+                    aria-label="拖到此处删除该识别颜色"
+                  >
+                    <Trash2 size={18} />
+                    <span>{isOverTrash ? '松手删除这个识别颜色' : '拖到此处删除这个识别颜色'}</span>
+                  </div>
+                )}
 
-                    const pinTarget = {
-                      partId: m.partId,
-                      partIndex: m.partIndex,
-                      partLabel: m.label,
-                      colorIndex: m.colorIndex,
-                      originalPoint: m.point,
-                      originalHex: m.hex,
-                    };
+                {/* Floating Drag-Adjust Status / Confirmation Dock inside Canvas Viewport */}
+                {pendingAdjust && (
+                  <div className="card-fs-adjust-dock">
+                    {!pendingAdjust.isDragging ? (
+                      renderAdjustConfirmBar(false)
+                    ) : (
+                      <div className="card-adjust-bar">
+                        <div className="card-adjust-compare">
+                          <span className="layer-tag-pill role-untagged">正在拖动取色</span>
+                          <strong style={{ fontSize: 12.5 }}>{pendingAdjust.partLabel}</strong>
+                          <span className="card-adjust-chip">
+                            <span
+                              className="swatch-dot"
+                              style={{
+                                backgroundColor: pendingAdjust.originalHex,
+                                width: 12,
+                                height: 12,
+                              }}
+                            />
+                            <span>{pendingAdjust.originalHex}</span>
+                          </span>
+                          <span style={{ color: 'var(--ink-muted)' }}>→</span>
+                          <span className="card-adjust-chip" style={{ borderColor: 'var(--warn)' }}>
+                            <span
+                              className="swatch-dot"
+                              style={{
+                                backgroundColor: pendingAdjust.nextHex,
+                                width: 12,
+                                height: 12,
+                              }}
+                            />
+                            <span>{pendingAdjust.nextHex}</span>
+                          </span>
+                          <span style={{ fontSize: 11, color: 'var(--ink-secondary)' }}>
+                            {isOverTrash
+                              ? '松手删除该识别颜色'
+                              : '松手后点「确定应用」，或拖到下方垃圾桶删除'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
-                    if (!showLabels) {
-                      return (
-                        <button
-                          key={m.key}
-                          type="button"
-                          className={`card-pin ${isSel ? 'selected' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
-                          style={{
-                            left: `${displayPoint.x * 100}%`,
-                            top: `${displayPoint.y * 100}%`,
-                            backgroundColor: displayHex,
-                            color: getContrastInk(displayHex),
-                          }}
-                          onContextMenu={(e) => e.preventDefault()}
-                          onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (suppressNextClickRef.current) return;
-                            onSelectPart(m.partId);
-                          }}
-                          title={`${m.partIndex}. ${m.label}${m.roleText ? ` · ${m.roleText}` : ''} (${displayHex}) — 长按拖动调整取色`}
-                        >
-                          {m.partIndex}
-                        </button>
-                      );
-                    }
-
-                    return (
-                      <button
-                        key={m.key}
-                        type="button"
-                        className={`card-label-pin ${isSel ? 'selected' : ''} ${displayPoint.x > 0.72 ? 'flip-left' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
-                        style={{
-                          left: `${displayPoint.x * 100}%`,
-                          top: `${displayPoint.y * 100}%`,
-                        }}
-                        onContextMenu={(e) => e.preventDefault()}
-                        onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (suppressNextClickRef.current) return;
-                          onSelectPart(m.partId);
-                        }}
-                        title={`${m.partIndex}. ${m.label}${m.roleText ? `（${m.roleText}）` : ''} · ${displayHex}（长按拖动圆圈调整颜色）`}
-                      >
-                        <span
-                          className="card-label-pin-dot"
-                          style={{
-                            backgroundColor: displayHex,
-                            color: getContrastInk(displayHex),
-                          }}
-                        >
-                          {m.partIndex}
-                        </span>
-                        <span className="card-label-pin-text">{m.label}</span>
-                        {m.roleText && (
-                          <span className="card-label-pin-role">{m.roleText}</span>
-                        )}
-                        {m.targetLayerText && (
-                          <span className="card-label-pin-target">→ {m.targetLayerText}</span>
-                        )}
-                      </button>
-                    );
-                  })}
-
-                {/* Fullscreen Missing Color Callout Pills */}
-                {showPins &&
-                  !isPicking &&
-                  missingColors.map((mc) => {
-                    const isHi = mc.id === highlightedMissingId;
-                    return (
-                      <button
-                        key={mc.id}
-                        type="button"
-                        className={`card-label-pin missing ${isHi ? 'selected' : ''} ${mc.anchor.x > 0.72 ? 'flip-left' : ''}`}
-                        style={{
-                          left: `${mc.anchor.x * 100}%`,
-                          top: `${mc.anchor.y * 100}%`,
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onPromoteMissingToPart?.(mc);
-                        }}
-                        title={`疑似遗漏色：${mc.suggestedLabel} (${mc.hex}) — 点击直接收录为正式部位`}
-                      >
-                        <span
-                          className="card-label-pin-dot"
-                          style={{
-                            backgroundColor: mc.hex,
-                            color: getContrastInk(mc.hex),
-                          }}
-                        >
-                          !
-                        </span>
-                        <span className="card-label-pin-text">
-                          疑似遗漏 · {mc.suggestedLabel}
-                        </span>
-                      </button>
-                    );
-                  })}
+                {/* Subtle bottom-left gesture hint when idle */}
+                {!pendingAdjust && !isPicking && (
+                  <div className="card-fs-hint-pill">
+                    长按色点拖动调色 · 滚轮/双指缩放 · 右侧可逐点开关小眼睛
+                  </div>
+                )}
               </div>
 
-              {/* Crisp Untransformed Magnified Eyedropper Loupe inside Fullscreen */}
-              {loupe && (
-                <div
-                  className="eyedropper-loupe"
-                  style={{ left: loupe.localX, top: loupe.localY }}
+              {/* Right-Side Layer-Style Swatch, Visibility & Purpose Inspector Panel */}
+              {fsSidebarOpen && (
+                <aside
+                  id="card-fs-sidebar"
+                  className="card-fs-sidebar"
+                  aria-label="全屏色点、可见性与用途管理栏"
                 >
-                  <div className="loupe-ring" style={{ borderColor: loupe.hex }}>
-                    <canvas ref={loupeCanvasRef} width={11} height={11} />
-                    <div className="loupe-crosshair" />
-                  </div>
-                  <div className="loupe-hex">{loupe.hex}</div>
-                </div>
-              )}
+                  {/* Sidebar Master Header with Moved Visibility Controls */}
+                  <div className="card-fs-sidebar-header">
+                    <div className="card-fs-sidebar-title-row">
+                      <strong style={{ fontSize: 12.5, color: 'var(--ink-primary)' }}>
+                        色点与用途列表
+                      </strong>
+                      <span className="pane-meta">
+                        显示 {visibleMarkersCount}/{markers.length} 点
+                      </span>
+                    </div>
 
-              {/* Floating Trash Drop Zone visible while dragging a color pin in fullscreen */}
-              {pendingAdjust?.isDragging && (
-                <div
-                  ref={trashZoneRef}
-                  id="card-fs-trash-zone"
-                  className={`card-fs-trash-zone ${isOverTrash ? 'armed' : ''}`}
-                  aria-label="拖到此处删除该识别颜色"
-                >
-                  <Trash2 size={18} />
-                  <span>{isOverTrash ? '松手删除这个识别颜色' : '拖到此处删除这个识别颜色'}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Fullscreen Bottom Quick Inspector Bar OR Pending Pin Confirmation Bar */}
-            <footer className="card-fs-footer">
-              {pendingAdjust && !pendingAdjust.isDragging ? (
-                <div style={{ width: '100%' }}>{renderAdjustConfirmBar(false)}</div>
-              ) : pendingAdjust && pendingAdjust.isDragging ? (
-                <div className="card-fs-inspector-main">
-                  <span className="layer-tag-pill role-untagged">正在拖动取色</span>
-                  <strong style={{ fontSize: 13 }}>{pendingAdjust.partLabel}</strong>
-                  <span className="card-adjust-chip">
-                    <span
-                      className="swatch-dot"
-                      style={{ backgroundColor: pendingAdjust.originalHex, width: 12, height: 12 }}
-                    />
-                    <span>{pendingAdjust.originalHex}</span>
-                  </span>
-                  <span style={{ color: 'var(--ink-muted)' }}>→</span>
-                  <span className="card-adjust-chip" style={{ borderColor: 'var(--warn)' }}>
-                    <span
-                      className="swatch-dot"
-                      style={{ backgroundColor: pendingAdjust.nextHex, width: 12, height: 12 }}
-                    />
-                    <span>{pendingAdjust.nextHex}</span>
-                  </span>
-                  <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
-                    {isOverTrash
-                      ? '松手即可删除该识别颜色（支持撤回）'
-                      : '松手后点「确定应用」生效，或拖到下方垃圾桶删除'}
-                  </span>
-                </div>
-              ) : selectedPart ? (
-                <>
-                  {editingFsLayer && (
-                    <LayerPurposeEditor
-                      key={editingFsLayer.id}
-                      layer={editingFsLayer}
-                      existingTag={layerTags[editingFsLayer.id]}
-                      className="card-fs-purpose-popover"
-                      onSave={(nextTag) => {
-                        onUpdateLayerTag(editingFsLayer.id, nextTag);
-                        setEditingFsLayerId(null);
-                      }}
-                      onClear={() => {
-                        onUpdateLayerTag(editingFsLayer.id, null);
-                        setEditingFsLayerId(null);
-                      }}
-                      onCancel={() => setEditingFsLayerId(null)}
-                    />
-                  )}
-
-                  <div className="card-fs-inspector-main">
-                    <span
-                      className="part-index"
-                      style={{
-                        backgroundColor:
-                          selectedPart.colors[Math.floor(selectedPart.colors.length / 2)]?.hex ??
-                          '#666666',
-                        color: getContrastInk(
-                          selectedPart.colors[Math.floor(selectedPart.colors.length / 2)]?.hex ??
-                            '#666666',
-                        ),
-                      }}
-                    >
-                      {parts.findIndex((p) => p.id === selectedPart.id) + 1}
-                    </span>
-
-                    <input
-                      id="input-fs-part-label"
-                      type="text"
-                      className="card-fs-edit-input"
-                      value={selectedPart.label}
-                      aria-label="颜色/部位名称"
-                      placeholder="输入颜色/部位名…"
-                      title="修改颜色/部位名称（支持撤回）"
-                      onChange={(e) =>
-                        onUpdatePart(selectedPart.id, { label: e.target.value }, '修改部位名称', {
-                          coalesceKey: `part-label:${selectedPart.id}`,
-                          coalesceMs: 900,
-                        })
-                      }
-                    />
-
-                    <select
-                      id="select-fs-part-category"
-                      className="card-fs-edit-select"
-                      aria-label="部位功能大类"
-                      title="修改功能大类（头发/身体/服饰/装饰/其他）"
-                      value={selectedPart.category}
-                      onChange={(e) => {
-                        const nextCat = e.target.value as PartCategory;
-                        const nextSub = CATEGORY_METADATA[nextCat].subParts[0];
-                        onUpdatePart(
-                          selectedPart.id,
-                          { category: nextCat, subPart: nextSub },
-                          '修改部位功能分类',
-                        );
-                      }}
-                    >
-                      {PART_CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {CATEGORY_METADATA[cat].label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <select
-                      id="select-fs-part-subpart"
-                      className="card-fs-edit-select"
-                      aria-label="细分功能部位"
-                      title="修改细分部位"
-                      value={selectedPart.subPart}
-                      onChange={(e) =>
-                        onUpdatePart(selectedPart.id, { subPart: e.target.value }, '修改细分部位')
-                      }
-                    >
-                      {!CATEGORY_METADATA[selectedPart.category].subParts.includes(
-                        selectedPart.subPart,
-                      ) && <option value={selectedPart.subPart}>{selectedPart.subPart}</option>}
-                      {CATEGORY_METADATA[selectedPart.category].subParts.map((sp) => (
-                        <option key={sp} value={sp}>
-                          {sp}
-                        </option>
-                      ))}
-                    </select>
-
-                    <select
-                      id="select-fs-part-layer"
-                      className="card-fs-edit-select"
-                      aria-label="绑定 PSD 图层"
-                      title="选择或更换绑定的 PSD 图层（同时显示图层名与识别用途）"
-                      value={selectedPart.mappedLayerIds[0] ?? ''}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setEditingFsLayerId(null);
-                        onUpdatePart(
-                          selectedPart.id,
-                          { mappedLayerIds: val ? [val] : [] },
-                          '更改 PSD 图层绑定',
-                        );
-                      }}
-                    >
-                      <option value="">
-                        {paintablePsdLayers.length === 0 ? '未导入 PSD 图层' : '未绑定 PSD 图层…'}
-                      </option>
-                      {paintablePsdLayers.map((layer) => (
-                        <option key={layer.id} value={layer.id}>
-                          {formatLayerNameWithPurpose(layer, layerTags[layer.id], { usePath: true })}
-                        </option>
-                      ))}
-                    </select>
-
-                    {boundLayer && (
+                    <div className="card-fs-sidebar-controls">
                       <button
-                        id="btn-fs-edit-layer-purpose"
+                        id="btn-fs-show-all"
                         type="button"
-                        className={`btn btn-sm ${editingFsLayer?.id === boundLayer.id ? 'btn-accent' : 'btn-surface'}`}
-                        onClick={() =>
-                          setEditingFsLayerId((cur) =>
-                            cur === boundLayer.id ? null : boundLayer.id,
-                          )
-                        }
-                        title={`手动修改 PSD 图层「${boundLayer.name}」的识别用途（如果识别有误）`}
+                        className={`btn btn-sm ${isAllDotsVisible ? 'btn-active' : 'btn-surface'}`}
+                        onClick={handleShowAllPins}
+                        title="在色卡图上显示全部颜色标点"
                       >
-                        <SlidersHorizontal size={12} />
-                        <span>改图层用途</span>
+                        <Eye size={12} />
+                        <span>全部显示</span>
                       </button>
-                    )}
 
-                    <div className="swatch-row">
-                      {selectedPart.colors.map((c, idx) => (
-                        <span key={`${c.hex}_${idx}`} className="swatch-chip">
-                          <span className="swatch-dot" style={{ backgroundColor: c.hex }} />
-                          <span>{c.hex}</span>
-                        </span>
-                      ))}
+                      <button
+                        id="btn-fs-hide-all"
+                        type="button"
+                        className={`btn btn-sm ${!showPins ? 'btn-active' : 'btn-surface'}`}
+                        onClick={handleHideAllPins}
+                        title="暂时隐藏色卡图上所有颜色标点，方便查看原图"
+                      >
+                        <EyeOff size={12} />
+                        <span>全部隐藏</span>
+                      </button>
+
+                      <button
+                        id="btn-fs-toggle-labels"
+                        type="button"
+                        className={`btn btn-sm ${showLabels && showPins ? 'btn-active' : 'btn-surface'}`}
+                        onClick={() => {
+                          if (!showPins) {
+                            setShowPins(true);
+                            setShowLabels(true);
+                          } else {
+                            setShowLabels((v) => !v);
+                          }
+                        }}
+                        title="切换画布标点显示模式：完整用途胶囊 / 简洁数字圆点"
+                      >
+                        <Tag size={12} />
+                        <span>标签</span>
+                      </button>
+
+                      <button
+                        id="btn-fs-toggle-waste"
+                        type="button"
+                        className={`btn btn-sm ${showWaste ? 'btn-active' : 'btn-surface'}`}
+                        onClick={() => setShowWaste((v) => !v)}
+                        title="显示/隐藏已屏蔽的废色/文字/水印区"
+                      >
+                        <span>废色 ({ignoredRegions.length})</span>
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent"
-                    onClick={() => {
-                      cancelPendingAdjust();
-                      setEditingFsLayerId(null);
-                      onSetEyedropperIntent({
-                        mode: 'add-to-part',
-                        partId: selectedPart.id,
-                        label: selectedPart.label,
-                      });
-                    }}
-                    title="在当前放大视图中为该部位补采一个颜色"
-                  >
-                    <Plus size={12} />
-                    <span>补采到此部位</span>
-                  </button>
-                </>
-              ) : (
-                <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                  长按任意色卡标点拖动即可微调颜色 · 滚轮/双指缩放（50%–500%），拖动平移。
-                </span>
+
+                  {/* Scrollable Inspector List */}
+                  <div className="card-fs-sidebar-list">
+                    {/* Global Notes from Color Card (e.g. 衣服和配饰可互通 / 右边为阴影部分) */}
+                    {(globalNotes || onChangeGlobalNotes) && (
+                      <div className="card-fs-notes-box">
+                        <div className="card-fs-section-label">
+                          <span>色卡整体备注</span>
+                        </div>
+                        <textarea
+                          rows={2}
+                          className="card-fs-notes-textarea"
+                          value={globalNotes}
+                          placeholder="自动提取或手动补充整张色卡备注（如：衣服和配饰可互通）…"
+                          onChange={(e) => onChangeGlobalNotes?.(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    {/* Recognized Parts & Per-Color Dots (Layer-Panel Style) */}
+                    {parts.length === 0 ? (
+                      <div className="callout" style={{ textAlign: 'center', margin: '4px 0' }}>
+                        尚无识别部位；点上方「吸色新建」或先运行「智能识色配对」。
+                      </div>
+                    ) : (
+                      <div className="card-fs-part-list">
+                        {parts.map((part, idx) => {
+                          const partNo = idx + 1;
+                          const isSel = part.id === selectedPartId;
+                          const partVisible = isPartAnyDotVisible(part);
+                          const mainHex =
+                            part.colors[Math.floor(part.colors.length / 2)]?.hex ?? '#666666';
+                          const mappedText = resolveMappedLayerText(part, psdLayers, layerTags);
+                          const datalistId = `fs-subpart-list-${part.category}`;
+
+                          return (
+                            <div
+                              key={part.id}
+                              data-fs-part-id={part.id}
+                              className={`card-fs-part-card ${isSel ? 'selected' : ''} ${!partVisible ? 'dimmed' : ''}`}
+                              onClick={() => {
+                                onSelectPart(part.id);
+                                setEditingFsLayerId(null);
+                              }}
+                            >
+                              {/* Part Header Row */}
+                              <div className="card-fs-part-head">
+                                <button
+                                  type="button"
+                                  data-part-eye={part.id}
+                                  className="layer-vis-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    togglePartVisibility(part);
+                                  }}
+                                  aria-label={
+                                    partVisible
+                                      ? `隐藏「${part.label}」全部标点`
+                                      : `显示「${part.label}」全部标点`
+                                  }
+                                  title={
+                                    partVisible
+                                      ? `隐藏「${part.label}」在色卡上的全部色点`
+                                      : `显示「${part.label}」在色卡上的全部色点`
+                                  }
+                                >
+                                  {partVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+                                </button>
+
+                                <span
+                                  className="part-index"
+                                  style={{
+                                    backgroundColor: mainHex,
+                                    color: getContrastInk(mainHex),
+                                    width: 18,
+                                    height: 18,
+                                    fontSize: 10,
+                                  }}
+                                >
+                                  {partNo}
+                                </span>
+
+                                <div className="card-fs-part-meta">
+                                  <div className="card-fs-part-title-line">
+                                    <span className="card-fs-part-name">{part.label}</span>
+                                    <span className="card-fs-subpart-badge">
+                                      {CATEGORY_METADATA[part.category].label} · {part.subPart}
+                                    </span>
+                                  </div>
+                                  {mappedText && (
+                                    <div className="card-fs-bound-hint" title={mappedText}>
+                                      → {mappedText}
+                                    </div>
+                                  )}
+                                  {part.notes && !isSel && (
+                                    <div className="card-fs-note-preview">{part.notes}</div>
+                                  )}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  data-part-solo={part.id}
+                                  className="card-fs-mini-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    soloPartVisibility(part);
+                                  }}
+                                  title="只看此部位标点（再次点击恢复全部显示）"
+                                >
+                                  <Focus size={11} />
+                                </button>
+
+                                {onDeletePart && (
+                                  <button
+                                    type="button"
+                                    className="card-fs-mini-btn danger"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onDeletePart(part.id);
+                                    }}
+                                    title={`删除部位「${part.label}」（可撤回）`}
+                                  >
+                                    <Trash2 size={11} />
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Nested Individual Color Dot Rows (each has its own Eye + Free-Text Label + Hex) */}
+                              <div className="card-fs-dots-list">
+                                {part.colors.map((c, colorIndex) => {
+                                  const dotKey = getColorDotKey(part.id, colorIndex);
+                                  const dotVisible = isDotVisible(dotKey);
+                                  const isFocused = focusedDotKey === dotKey;
+                                  const fallbackLabel =
+                                    resolveDotDisplayLabel(
+                                      part,
+                                      c,
+                                      colorIndex,
+                                      part.colors.length,
+                                    ) ?? `色${colorIndex + 1}`;
+
+                                  return (
+                                    <div
+                                      key={`${dotKey}_${c.hex}`}
+                                      className={`card-fs-dot-row ${isFocused ? 'focused' : ''} ${!dotVisible ? 'dimmed' : ''}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setFocusedDotKey(dotKey);
+                                        onSelectPart(part.id);
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-dot-eye={dotKey}
+                                        className="layer-vis-btn card-fs-dot-eye"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          toggleDotVisibility(part.id, colorIndex);
+                                        }}
+                                        aria-label={
+                                          dotVisible
+                                            ? `隐藏色点 ${c.label || fallbackLabel}`
+                                            : `显示色点 ${c.label || fallbackLabel}`
+                                        }
+                                        title={
+                                          dotVisible
+                                            ? '隐藏此单个色点'
+                                            : '显示此单个色点'
+                                        }
+                                      >
+                                        {dotVisible ? <Eye size={12} /> : <EyeOff size={12} />}
+                                      </button>
+
+                                      <span
+                                        className="swatch-dot"
+                                        style={{
+                                          backgroundColor: c.hex,
+                                          width: 14,
+                                          height: 14,
+                                        }}
+                                      />
+
+                                      <input
+                                        type="text"
+                                        className="card-fs-dot-label-input"
+                                        aria-label={`${part.label}第${colorIndex + 1}个色点用途`}
+                                        value={c.label ?? ''}
+                                        placeholder={fallbackLabel}
+                                        title="自由输入该色点说明（如：底色 / 阴影1 / 上 / 中 / 下 / 眼尾 / 眼角），不写死分类"
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) =>
+                                          handleUpdateDotLabel(part, colorIndex, e.target.value)
+                                        }
+                                      />
+
+                                      <span className="card-fs-dot-hex">{c.hex}</span>
+
+                                      <button
+                                        type="button"
+                                        className="card-fs-mini-btn danger"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onDeletePinColor({ partId: part.id, colorIndex });
+                                        }}
+                                        title={`删除色点 ${c.hex}（可撤回）`}
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              {/* Inline Selected Part Full Editor (Name, Category, Free-Text SubPart, Notes, PSD Layer) */}
+                              {isSel && (
+                                <div
+                                  className="card-fs-part-editor"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="card-fs-editor-row">
+                                    <label className="card-fs-editor-field" style={{ flex: 1.2 }}>
+                                      <span>部位名称</span>
+                                      <input
+                                        id="input-fs-part-label"
+                                        type="text"
+                                        className="card-fs-edit-input"
+                                        style={{ width: '100%' }}
+                                        value={part.label}
+                                        placeholder="输入颜色/部位名…"
+                                        onChange={(e) =>
+                                          onUpdatePart(
+                                            part.id,
+                                            { label: e.target.value },
+                                            '修改部位名称',
+                                            {
+                                              coalesceKey: `part-label:${part.id}`,
+                                              coalesceMs: 900,
+                                            },
+                                          )
+                                        }
+                                      />
+                                    </label>
+
+                                    <label className="card-fs-editor-field" style={{ flex: 0.9 }}>
+                                      <span>功能大类</span>
+                                      <select
+                                        id="select-fs-part-category"
+                                        className="card-fs-edit-select"
+                                        style={{ width: '100%' }}
+                                        value={part.category}
+                                        onChange={(e) => {
+                                          const nextCat = e.target.value as PartCategory;
+                                          onUpdatePart(
+                                            part.id,
+                                            { category: nextCat },
+                                            '修改部位功能大类',
+                                          );
+                                        }}
+                                      >
+                                        {PART_CATEGORIES.map((cat) => (
+                                          <option key={cat} value={cat}>
+                                            {CATEGORY_METADATA[cat].label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  </div>
+
+                                  <div className="card-fs-editor-row">
+                                    <label className="card-fs-editor-field" style={{ flex: 1 }}>
+                                      <span>细分用途（可自由输入，不限固定选项）</span>
+                                      <input
+                                        id="input-fs-part-subpart"
+                                        type="text"
+                                        list={datalistId}
+                                        className="card-fs-edit-input"
+                                        style={{ width: '100%', fontWeight: 500 }}
+                                        value={part.subPart}
+                                        placeholder="例如：从上到下 / 眼尾与眼角 / 睫毛 / 底色与阴影…"
+                                        onChange={(e) =>
+                                          onUpdatePart(
+                                            part.id,
+                                            { subPart: e.target.value },
+                                            '修改细分部位',
+                                            {
+                                              coalesceKey: `part-subpart:${part.id}`,
+                                              coalesceMs: 900,
+                                            },
+                                          )
+                                        }
+                                      />
+                                      <datalist id={datalistId}>
+                                        {CATEGORY_METADATA[part.category].subParts.map((sp) => (
+                                          <option key={sp} value={sp} />
+                                        ))}
+                                      </datalist>
+                                    </label>
+                                  </div>
+
+                                  <div className="card-fs-editor-row">
+                                    <label className="card-fs-editor-field" style={{ flex: 1 }}>
+                                      <span>部位备注</span>
+                                      <input
+                                        id="input-fs-part-notes"
+                                        type="text"
+                                        className="part-note-input"
+                                        value={part.notes}
+                                        placeholder="如：从上到下、底色+阴影1+阴影2、左眼尾右眼角…"
+                                        onChange={(e) =>
+                                          onUpdatePart(
+                                            part.id,
+                                            { notes: e.target.value },
+                                            '编辑部位备注',
+                                            {
+                                              coalesceKey: `part-note:${part.id}`,
+                                              coalesceMs: 900,
+                                            },
+                                          )
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+
+                                  <div className="card-fs-editor-row">
+                                    <label className="card-fs-editor-field" style={{ flex: 1 }}>
+                                      <span>绑定 PSD 图层</span>
+                                      <select
+                                        id="select-fs-part-layer"
+                                        className="card-fs-edit-select"
+                                        style={{ width: '100%' }}
+                                        value={part.mappedLayerIds[0] ?? ''}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setEditingFsLayerId(null);
+                                          onUpdatePart(
+                                            part.id,
+                                            { mappedLayerIds: val ? [val] : [] },
+                                            '更改 PSD 图层绑定',
+                                          );
+                                        }}
+                                      >
+                                        <option value="">
+                                          {paintablePsdLayers.length === 0
+                                            ? '未导入 PSD 图层'
+                                            : '未绑定 PSD 图层…'}
+                                        </option>
+                                        {paintablePsdLayers.map((layer) => (
+                                          <option key={layer.id} value={layer.id}>
+                                            {formatLayerNameWithPurpose(layer, layerTags[layer.id], {
+                                              usePath: true,
+                                            })}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  </div>
+
+                                  <div className="card-fs-editor-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-accent"
+                                      onClick={() => {
+                                        cancelPendingAdjust();
+                                        setEditingFsLayerId(null);
+                                        onSetEyedropperIntent({
+                                          mode: 'add-to-part',
+                                          partId: part.id,
+                                          label: part.label,
+                                        });
+                                      }}
+                                      title="在色卡图上为该部位补采一个颜色"
+                                    >
+                                      <Plus size={12} />
+                                      <span>补采到此部位</span>
+                                    </button>
+
+                                    {boundLayer && (
+                                      <button
+                                        id="btn-fs-edit-layer-purpose"
+                                        type="button"
+                                        className={`btn btn-sm ${editingFsLayer?.id === boundLayer.id ? 'btn-accent' : 'btn-surface'}`}
+                                        onClick={() =>
+                                          setEditingFsLayerId((cur) =>
+                                            cur === boundLayer.id ? null : boundLayer.id,
+                                          )
+                                        }
+                                        title={`手动修改 PSD 图层「${boundLayer.name}」的识别用途`}
+                                      >
+                                        <SlidersHorizontal size={12} />
+                                        <span>改图层用途</span>
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {editingFsLayer && (
+                                    <LayerPurposeEditor
+                                      key={editingFsLayer.id}
+                                      layer={editingFsLayer}
+                                      existingTag={layerTags[editingFsLayer.id]}
+                                      onSave={(nextTag) => {
+                                        onUpdateLayerTag(editingFsLayer.id, nextTag);
+                                        setEditingFsLayerId(null);
+                                      }}
+                                      onClear={() => {
+                                        onUpdateLayerTag(editingFsLayer.id, null);
+                                        setEditingFsLayerId(null);
+                                      }}
+                                      onCancel={() => setEditingFsLayerId(null)}
+                                    />
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Missing Colors Guard Section (with individual Eye toggle + Promote) */}
+                    {missingColors.length > 0 && (
+                      <div className="card-fs-sub-section">
+                        <div className="card-fs-section-label warn">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <AlertTriangle size={12} />
+                            疑似遗漏色 ({missingColors.length})
+                          </span>
+                        </div>
+                        {missingColors.map((mc) => {
+                          const vis = showPins && !hiddenMissingIds.has(mc.id);
+                          return (
+                            <div
+                              key={mc.id}
+                              className={`card-fs-dot-row ${!vis ? 'dimmed' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                data-missing-eye={mc.id}
+                                className="layer-vis-btn card-fs-dot-eye"
+                                onClick={() => toggleMissingVisibility(mc.id)}
+                                title={vis ? '隐藏该遗漏色提示' : '显示该遗漏色提示'}
+                              >
+                                {vis ? <Eye size={12} /> : <EyeOff size={12} />}
+                              </button>
+                              <span
+                                className="swatch-dot"
+                                style={{ backgroundColor: mc.hex, width: 14, height: 14 }}
+                              />
+                              <span className="card-fs-aux-name">{mc.suggestedLabel}</span>
+                              <span className="card-fs-dot-hex">{mc.hex}</span>
+                              {onPromoteMissingToPart && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-surface"
+                                  style={{ height: 22, padding: '0 6px', fontSize: 10.5 }}
+                                  onClick={() => onPromoteMissingToPart(mc)}
+                                >
+                                  收录
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Ignored / Waste Regions Section (with individual Eye toggle + Rescue) */}
+                    {ignoredRegions.length > 0 && (
+                      <div className="card-fs-sub-section">
+                        <div className="card-fs-section-label">
+                          <span>已屏蔽废色/文字区 ({ignoredRegions.length})</span>
+                        </div>
+                        {ignoredRegions.map((ig) => {
+                          const vis = showWaste && !hiddenWasteIds.has(ig.id);
+                          return (
+                            <div
+                              key={ig.id}
+                              className={`card-fs-dot-row ${!vis ? 'dimmed' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                data-waste-eye={ig.id}
+                                className="layer-vis-btn card-fs-dot-eye"
+                                onClick={() => toggleWasteItemVisibility(ig.id)}
+                                title={vis ? '隐藏该屏蔽框' : '显示该屏蔽框'}
+                              >
+                                {vis ? <Eye size={12} /> : <EyeOff size={12} />}
+                              </button>
+                              <span className="card-fs-aux-name" title={ig.reason}>
+                                {ig.reason || ig.kind}
+                              </span>
+                              {onRescueWasteRegion && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ height: 22, padding: '0 6px', fontSize: 10.5 }}
+                                  onClick={() => onRescueWasteRegion(ig)}
+                                  title="解除屏蔽并提取该区域颜色"
+                                >
+                                  恢复
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </aside>
               )}
-            </footer>
+            </div>
           </div>,
           document.body,
         )

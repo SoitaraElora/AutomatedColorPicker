@@ -24,17 +24,17 @@ export const CATEGORY_METADATA: Record<PartCategory, CategoryMeta> = {
   hair: {
     id: 'hair',
     label: '头发',
-    subParts: ['前发', '后发', '挑染', '发尾渐变', '发丝阴影', '其他发部'],
+    subParts: ['前发', '后发', '挑染', '底色与阴影', '发尾渐变', '发丝阴影', '其他发部'],
   },
   body: {
     id: 'body',
     label: '身体与五官',
-    subParts: ['皮肤', '眼睛', '瞳孔高光', '腮红/唇色', '眉毛/睫毛'],
+    subParts: ['皮肤', '眼睛', '眼睛(从上到下)', '眼尾与眼角', '睫毛', '瞳孔高光', '腮红/唇色'],
   },
   clothing: {
     id: 'clothing',
     label: '服饰',
-    subParts: ['上衣/主体', '裙摆/下装', '内衬/辅色', '袖套/袜子', '蕾丝/花边'],
+    subParts: ['上衣/主体', '裙摆/下装', '内衬/辅色', '袖套/袜子', '蕾丝/花边', '底色与阴影'],
   },
   accessory: {
     id: 'accessory',
@@ -73,8 +73,10 @@ export interface SampledColor {
   readonly point?: NormalizedPoint;
   /** Share of pixels within the part's sampled region [0..1] */
   readonly weight: number;
-  /** Role hint within the color ramp */
+  /** Fallback tonal role hint within a ramp */
   readonly role: 'shadow' | 'base' | 'highlight' | 'accent';
+  /** Free-text per-swatch label from the color card or user (e.g. 底色 / 阴影1 / 上 / 中 / 下 / 眼尾 / 眼角) */
+  readonly label?: string;
 }
 
 export interface ColorPart {

@@ -165,11 +165,14 @@ export function LayerPurposeEditor({
 
         {draft.role === 'effect' && (
           <label className="layer-tag-editor-label">
-            <span>特殊保护类型</span>
-            <select
+            <span>特殊保护类型（可自由输入）</span>
+            <input
+              type="text"
+              list={`layer-effect-subparts-${layer.id}`}
               className="layer-bind-select"
               aria-label="特殊保护类型"
               value={draft.subPart}
+              placeholder="如：眼泪/泪光、背后投影…"
               onChange={(e) => {
                 const nextSub = e.target.value;
                 setDraft({
@@ -179,16 +182,12 @@ export function LayerPurposeEditor({
                   label: nextSub,
                 });
               }}
-            >
-              {!EFFECT_SUBPARTS.includes(draft.subPart as (typeof EFFECT_SUBPARTS)[number]) && (
-                <option value={draft.subPart}>{draft.subPart}</option>
-              )}
+            />
+            <datalist id={`layer-effect-subparts-${layer.id}`}>
               {EFFECT_SUBPARTS.map((sp) => (
-                <option key={sp} value={sp}>
-                  {sp}
-                </option>
+                <option key={sp} value={sp} />
               ))}
-            </select>
+            </datalist>
           </label>
         )}
 
@@ -223,11 +222,14 @@ export function LayerPurposeEditor({
       {draft.role === 'paint' && (
         <div className="layer-tag-editor-grid">
           <label className="layer-tag-editor-label">
-            <span>细分部位</span>
-            <select
+            <span>细分部位（可自由输入）</span>
+            <input
+              type="text"
+              list={`layer-paint-subparts-${layer.id}-${draft.category}`}
               className="layer-bind-select"
               aria-label="细分部位"
               value={draft.subPart}
+              placeholder="如：前发 / 眼尾与眼角 / 睫毛…"
               onChange={(e) => {
                 const nextSub = e.target.value;
                 setDraft({
@@ -236,16 +238,12 @@ export function LayerPurposeEditor({
                   label: draft.slotIndex ? `${nextSub}-${draft.slotIndex}` : nextSub,
                 });
               }}
-            >
-              {!CATEGORY_METADATA[draft.category].subParts.includes(draft.subPart) && (
-                <option value={draft.subPart}>{draft.subPart}</option>
-              )}
+            />
+            <datalist id={`layer-paint-subparts-${layer.id}-${draft.category}`}>
               {CATEGORY_METADATA[draft.category].subParts.map((sp) => (
-                <option key={sp} value={sp}>
-                  {sp}
-                </option>
+                <option key={sp} value={sp} />
               ))}
-            </select>
+            </datalist>
           </label>
 
           <label className="layer-tag-editor-label">

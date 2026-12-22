@@ -281,24 +281,27 @@ export function PalettePanel({
                             })
                           }
                         />
-                        <select
-                          className="part-sub-select"
+                        <input
+                          type="text"
+                          list={`palette-subpart-list-${part.category}`}
+                          className="part-sub-input"
                           value={part.subPart}
-                          aria-label="细分部位"
+                          aria-label="细分部位（可自由输入）"
+                          placeholder="自由填用途"
+                          title="可自由输入细分用途，也可点开下拉选择建议项"
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) =>
-                            onUpdatePart(part.id, { subPart: e.target.value }, '修改细分部位')
+                            onUpdatePart(part.id, { subPart: e.target.value }, '修改细分部位', {
+                              coalesceKey: `part-subpart:${part.id}`,
+                              coalesceMs: 900,
+                            })
                           }
-                        >
-                          {!CATEGORY_METADATA[part.category].subParts.includes(part.subPart) && (
-                            <option value={part.subPart}>{part.subPart}</option>
-                          )}
+                        />
+                        <datalist id={`palette-subpart-list-${part.category}`}>
                           {CATEGORY_METADATA[part.category].subParts.map((sp) => (
-                            <option key={sp} value={sp}>
-                              {sp}
-                            </option>
+                            <option key={sp} value={sp} />
                           ))}
-                        </select>
+                        </datalist>
                         <button
                           type="button"
                           className="btn btn-icon-sm btn-ghost"
@@ -312,39 +315,46 @@ export function PalettePanel({
                         </button>
                       </div>
 
-                      {/* Extracted Exact Color Ramp Swatches aligned with rampDirection */}
+                      {/* Extracted Exact Color Ramp Swatches (preserves labeled card order, or aligns with rampDirection) */}
                       <div className="swatch-row">
-                        {(rampDirection === 'light-left'
-                          ? [...part.colors.map((c, idx) => ({ c, idx }))].reverse()
-                          : part.colors.map((c, idx) => ({ c, idx }))
-                        ).map(({ c, idx }) => (
-                          <button
-                            key={`${c.hex}_${idx}`}
-                            type="button"
-                            className="swatch-chip"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onClickSwatch(c.hex, part.id);
-                            }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              if (part.colors.length > 1) {
-                                onRemoveColorFromPart(part.id, idx);
+                        {(() => {
+                          const hasCustomLabels = part.colors.some((c) => Boolean(c.label?.trim()));
+                          const ordered =
+                            !hasCustomLabels && rampDirection === 'light-left'
+                              ? [...part.colors.map((c, idx) => ({ c, idx }))].reverse()
+                              : part.colors.map((c, idx) => ({ c, idx }));
+                          return ordered.map(({ c, idx }) => (
+                            <button
+                              key={`${c.hex}_${idx}`}
+                              type="button"
+                              className="swatch-chip"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onClickSwatch(c.hex, part.id);
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (part.colors.length > 1) {
+                                  onRemoveColorFromPart(part.id, idx);
+                                }
+                              }}
+                              title={
+                                hasActiveStopToFill
+                                  ? `点击填入当前选中的渐变节点（${c.label ? `${c.label} ` : ''}${c.hex}），右键可移除`
+                                  : `点击复制/同步画笔色 ${c.label ? `${c.label} ` : ''}${c.hex}（右键可移除）`
                               }
-                            }}
-                            title={
-                              hasActiveStopToFill
-                                ? `点击填入当前选中的渐变节点（${c.hex}），右键可移除`
-                                : `点击复制色号 ${c.hex}（右键可移除）`
-                            }
-                          >
-                            <span
-                              className="swatch-dot"
-                              style={{ backgroundColor: c.hex }}
-                            />
-                            <span>{c.hex}</span>
-                          </button>
-                        ))}
+                            >
+                              <span
+                                className="swatch-dot"
+                                style={{ backgroundColor: c.hex }}
+                              />
+                              {c.label?.trim() && (
+                                <span className="swatch-chip-label">{c.label.trim()}</span>
+                              )}
+                              <span>{c.hex}</span>
+                            </button>
+                          ));
+                        })()}
                         <button
                           type="button"
                           className="swatch-add-btn"

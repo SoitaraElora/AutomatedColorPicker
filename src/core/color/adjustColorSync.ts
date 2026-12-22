@@ -38,17 +38,30 @@ export function countLayersUsingPartColor(
   return count;
 }
 
-function reassignColorRoles(sorted: readonly SampledColor[]): SampledColor[] {
-  return sorted.map((c, idx) => ({
-    ...c,
-    role:
-      sorted.length === 1
+function reassignColorRoles(colors: readonly SampledColor[]): SampledColor[] {
+  const hasCustomLabels = colors.some((c) => Boolean(c.label?.trim()));
+  const ordered = hasCustomLabels
+    ? [...colors]
+    : [...colors].sort((a, b) => a.lightness - b.lightness);
+  const byLightness = ordered
+    .map((c, idx) => ({ idx, L: c.lightness }))
+    .sort((a, b) => a.L - b.L);
+  const roleMap = new Map<number, SampledColor['role']>();
+  byLightness.forEach((entry, rank) => {
+    roleMap.set(
+      entry.idx,
+      byLightness.length === 1
         ? 'base'
-        : idx === 0
+        : rank === 0
           ? 'shadow'
-          : idx === sorted.length - 1
+          : rank === byLightness.length - 1
             ? 'highlight'
             : 'base',
+    );
+  });
+  return ordered.map((c, idx) => ({
+    ...c,
+    role: roleMap.get(idx) ?? 'base',
   }));
 }
 
@@ -75,7 +88,7 @@ export function applyPartColorAdjustmentToSnapshot(
   const nextHexUpper = adjustment.nextHex.toUpperCase();
   const prevMidIdx = Math.floor(targetPart.colors.length / 2);
 
-  // 1. Update the exact color circle (hex, rgb, lightness, point) and re-sort dark -> light
+  // 1. Update the exact color circle (preserving custom label & semantic order if labeled)
   const updatedRawColors: SampledColor[] = targetPart.colors.map((c, idx) =>
     idx === safeIdx
       ? {
@@ -89,9 +102,7 @@ export function applyPartColorAdjustmentToSnapshot(
         }
       : c,
   );
-  const sortedColors = reassignColorRoles(
-    [...updatedRawColors].sort((a, b) => a.lightness - b.lightness),
-  );
+  const sortedColors = reassignColorRoles(updatedRawColors);
 
   // Keep part.anchor synced if the adjusted circle was the single/primary anchor color
   const shouldMoveAnchor =
@@ -213,9 +224,7 @@ export function applyPartColorDeletionToSnapshot(
 
   // Case 2: Multi-color part -> remove only that sampled color & re-sync layers bound to this part
   const remainingRaw = targetPart.colors.filter((_, idx) => idx !== safeIdx);
-  const sortedRemaining = reassignColorRoles(
-    [...remainingRaw].sort((a, b) => a.lightness - b.lightness),
-  );
+  const sortedRemaining = reassignColorRoles(remainingRaw);
   const newMid = sortedRemaining[Math.floor(sortedRemaining.length / 2)];
   const nextAnchor = newMid?.point ?? targetPart.anchor;
 
