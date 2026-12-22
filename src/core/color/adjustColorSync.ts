@@ -1,0 +1,154 @@
+import type {
+  GradientMapConfig,
+  NormalizedPoint,
+  PsdLayerNode,
+  SampledColor,
+} from '../types.ts';
+import type { StudioSnapshot } from '../../state/useStudioHistory.ts';
+import { synthesizeGradientMapFromColors } from './gradient.ts';
+
+export interface PinColorAdjustmentInput {
+  readonly partId: string;
+  readonly colorIndex: number;
+  readonly oldHex: string;
+  readonly nextPoint: NormalizedPoint;
+  readonly nextHex: string;
+  readonly nextRgb: { readonly r: number; readonly g: number; readonly b: number };
+  readonly nextLightness: number;
+}
+
+/**
+ * Counts how many active PSD layers currently reference either this ColorPart (`sourcePartId`)
+ * or directly use `oldHex` in any gradient stop.
+ */
+export function countLayersUsingPartColor(
+  gradientMaps: Record<string, GradientMapConfig>,
+  partId: string,
+  oldHex: string,
+): number {
+  const targetHex = oldHex.toUpperCase();
+  let count = 0;
+  for (const gm of Object.values(gradientMaps)) {
+    if (gm.sourcePartId === partId) {
+      count += 1;
+    } else if (gm.stops.some((s) => s.hex.toUpperCase() === targetHex)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function reassignColorRoles(sorted: readonly SampledColor[]): SampledColor[] {
+  return sorted.map((c, idx) => ({
+    ...c,
+    role:
+      sorted.length === 1
+        ? 'base'
+        : idx === 0
+          ? 'shadow'
+          : idx === sorted.length - 1
+            ? 'highlight'
+            : 'base',
+  }));
+}
+
+/**
+ * Atomically updates a single sampled color circle on a ColorPart AND synchronizes every
+ * PSD layer GradientMapConfig that already uses this part (`sourcePartId === partId`) or
+ * directly references `oldHex` in its gradient stops.
+ * Designed to run inside a single `useStudioHistory.applyEdit` step so Undo/Redo restores
+ * both the color card pin AND every synchronized PSD layer together.
+ */
+export function applyPartColorAdjustmentToSnapshot(
+  prev: StudioSnapshot,
+  adjustment: PinColorAdjustmentInput,
+  psdLayers: readonly PsdLayerNode[],
+  autoRange: boolean,
+): { readonly nextSnapshot: StudioSnapshot; readonly syncedLayerCount: number } {
+  const targetPart = prev.parts.find((p) => p.id === adjustment.partId);
+  if (!targetPart) {
+    return { nextSnapshot: prev, syncedLayerCount: 0 };
+  }
+
+  const safeIdx = Math.max(0, Math.min(targetPart.colors.length - 1, adjustment.colorIndex));
+  const oldHexUpper = (targetPart.colors[safeIdx]?.hex ?? adjustment.oldHex).toUpperCase();
+  const nextHexUpper = adjustment.nextHex.toUpperCase();
+  const prevMidIdx = Math.floor(targetPart.colors.length / 2);
+
+  // 1. Update the exact color circle (hex, rgb, lightness, point) and re-sort dark -> light
+  const updatedRawColors: SampledColor[] = targetPart.colors.map((c, idx) =>
+    idx === safeIdx
+      ? {
+          ...c,
+          hex: nextHexUpper,
+          r: adjustment.nextRgb.r,
+          g: adjustment.nextRgb.g,
+          b: adjustment.nextRgb.b,
+          lightness: adjustment.nextLightness,
+          point: adjustment.nextPoint,
+        }
+      : c,
+  );
+  const sortedColors = reassignColorRoles(
+    [...updatedRawColors].sort((a, b) => a.lightness - b.lightness),
+  );
+
+  // Keep part.anchor synced if the adjusted circle was the single/primary anchor color
+  const shouldMoveAnchor =
+    targetPart.colors.length <= 1 ||
+    safeIdx === prevMidIdx ||
+    !targetPart.colors[safeIdx]?.point;
+  const nextAnchor = shouldMoveAnchor ? adjustment.nextPoint : targetPart.anchor;
+
+  const nextParts = prev.parts.map((p) =>
+    p.id === targetPart.id
+      ? {
+          ...p,
+          anchor: nextAnchor,
+          colors: sortedColors,
+        }
+      : p,
+  );
+
+  // 2. Synchronize every PSD layer that already used this ColorPart or exact color
+  const layerMap = new Map(psdLayers.map((l) => [l.id, l]));
+  const nextGradientMaps: Record<string, GradientMapConfig> = { ...prev.gradientMaps };
+  let syncedLayerCount = 0;
+
+  for (const [layerId, gm] of Object.entries(prev.gradientMaps)) {
+    if (gm.sourcePartId === targetPart.id) {
+      const targetLayer = layerMap.get(layerId);
+      const resynthesized = synthesizeGradientMapFromColors(sortedColors, {
+        style: gm.presetStyle ?? 'natural',
+        sourcePartId: targetPart.id,
+        existingStrength: gm.strength,
+        targetLuminance: autoRange ? targetLayer?.luminanceStats : undefined,
+      });
+      nextGradientMaps[layerId] = {
+        ...resynthesized,
+        enabled: gm.enabled,
+        interpolation: gm.interpolation,
+        grayscaleMode: gm.grayscaleMode,
+        preserveLuminance: gm.preserveLuminance,
+      };
+      syncedLayerCount += 1;
+    } else if (gm.stops.some((s) => s.hex.toUpperCase() === oldHexUpper)) {
+      nextGradientMaps[layerId] = {
+        ...gm,
+        stops: gm.stops.map((s) =>
+          s.hex.toUpperCase() === oldHexUpper ? { ...s, hex: nextHexUpper } : s,
+        ),
+      };
+      syncedLayerCount += 1;
+    }
+  }
+
+  return {
+    syncedLayerCount,
+    nextSnapshot: {
+      ...prev,
+      parts: nextParts,
+      gradientMaps: nextGradientMaps,
+    },
+  };
+}

@@ -1,6 +1,11 @@
 import { Effect } from 'effect';
 import { Image as ImageIcon, Layers, Palette } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  applyPartColorAdjustmentToSnapshot,
+  countLayersUsingPartColor,
+  type PinColorAdjustmentInput,
+} from './core/color/adjustColorSync.ts';
 import { synthesizeGradientMapFromColors } from './core/color/gradient.ts';
 import { buildProcreateSwatchesFile } from './core/color/procreateSwatches.ts';
 import { detectBackgroundProfile, sampleColorsFromRegion } from './core/color/sampler.ts';
@@ -102,6 +107,7 @@ export function App() {
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [activeStopId, setActiveStopId] = useState<string | null>(null);
   const [eyedropperIntent, setEyedropperIntent] = useState<EyedropperIntent>({ mode: 'idle' });
+  const [cardCollapsed, setCardCollapsed] = useState(false);
 
   // Async & modal statuses
   const [isParsingPsd, setIsParsingPsd] = useState(false);
@@ -957,6 +963,33 @@ export function App() {
     }
   }, [parts, colorCard, pushToast]);
 
+  const handleCommitPinColorAdjustment = useCallback(
+    (adjustment: PinColorAdjustmentInput) => {
+      const targetPart = parts.find((p) => p.id === adjustment.partId);
+      const partLabel = targetPart?.label ?? '部位';
+      const syncedCount = countLayersUsingPartColor(
+        gradientMaps,
+        adjustment.partId,
+        adjustment.oldHex,
+      );
+      const psdLayers = psdDoc?.layers ?? [];
+
+      history.applyEdit(
+        `微调「${partLabel}」取色 ${adjustment.oldHex}→${adjustment.nextHex}`,
+        (prev) =>
+          applyPartColorAdjustmentToSnapshot(prev, adjustment, psdLayers, autoRange).nextSnapshot,
+      );
+
+      pushToast(
+        syncedCount > 0
+          ? `已更新「${partLabel}」取色 ${adjustment.oldHex} → ${adjustment.nextHex}，并同步修改 ${syncedCount} 个已用 PSD 图层`
+          : `已更新「${partLabel}」取色 ${adjustment.oldHex} → ${adjustment.nextHex}`,
+        3800,
+      );
+    },
+    [parts, gradientMaps, psdDoc, autoRange, history, pushToast],
+  );
+
   return (
     <div className="studio-app">
       <TopBar
@@ -991,9 +1024,12 @@ export function App() {
             ignoredRegions={ignoredRegions}
             psdLayers={psdDoc?.layers ?? []}
             layerTags={layerTags}
+            gradientMaps={gradientMaps}
             selectedPartId={selectedPartId}
             highlightedMissingId={highlightedMissingId}
             eyedropperIntent={eyedropperIntent}
+            collapsed={cardCollapsed}
+            onToggleCollapsed={() => setCardCollapsed((v) => !v)}
             onSetEyedropperIntent={setEyedropperIntent}
             onSelectPart={(partId) => {
               setSelectedPartId(partId);
@@ -1002,6 +1038,7 @@ export function App() {
                 setSelectedLayerId(found.mappedLayerIds[0]);
               }
             }}
+            onCommitPinColorAdjustment={handleCommitPinColorAdjustment}
             onPromoteMissingToPart={handlePromoteMissingToPart}
             onSampleComplete={handleCardSampleComplete}
             onImportCardFile={handleImportCardFile}
@@ -1036,6 +1073,7 @@ export function App() {
             onDeletePart={handleDeletePart}
             onRemoveColorFromPart={handleRemoveColorFromPart}
             onStartAddColorEyedropper={(partId, label) => {
+              setCardCollapsed(false);
               setEyedropperIntent({ mode: 'add-to-part', partId, label });
               setMobileTab('card');
             }}
@@ -1043,6 +1081,7 @@ export function App() {
             onApplyPartToMappedLayers={handleApplyPartToMappedLayers}
             onBatchApplyAllMapped={handleBatchApplyAllMapped}
             onLocateMissing={(id) => {
+              setCardCollapsed(false);
               setHighlightedMissingId(id);
               setMobileTab('card');
             }}
@@ -1139,6 +1178,7 @@ export function App() {
               pushToast('请先导入色卡图，再从色卡吸色');
               return;
             }
+            setCardCollapsed(false);
             setEyedropperIntent({ mode: 'pick-gradient-stop', stopId });
             setMobileTab('card');
             pushToast('请在左侧色卡图上按住拖动吸取颜色');

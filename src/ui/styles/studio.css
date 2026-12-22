@@ -711,6 +711,97 @@ button {
   z-index: 18;
 }
 
+/* Fully Collapsed Color Card Strip (leaves maximum vertical room for PalettePanel) */
+.card-collapsed-bar {
+  display: flex;
+  align-items: center;
+  padding: 5px 10px;
+  background: var(--bg-shell);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.card-expand-btn {
+  width: 100%;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.card-expand-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-control);
+  color: var(--ink-primary);
+}
+
+/* Active Long-Press Pin Adjustment State & Confirmation Bar */
+.card-pin.adjusting {
+  border-color: var(--warn);
+  box-shadow: 0 0 0 4px rgba(229, 168, 75, 0.36), 0 6px 18px rgba(0, 0, 0, 0.8);
+  z-index: 16;
+  cursor: grabbing;
+}
+
+.card-label-pin.adjusting {
+  border-color: var(--warn);
+  background: rgba(34, 28, 18, 0.96);
+  box-shadow: 0 0 0 3px rgba(229, 168, 75, 0.32), 0 6px 18px rgba(0, 0, 0, 0.8);
+  z-index: 16;
+  cursor: grabbing;
+}
+
+.card-adjust-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(24, 22, 20, 0.96);
+  border: 1px solid rgba(229, 168, 75, 0.55);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  font-size: 11.5px;
+  color: var(--ink-primary);
+  z-index: 20;
+}
+
+.card-adjust-bar.floating {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+}
+
+.card-adjust-compare {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.card-adjust-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 4px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-primary);
+}
+
 /* Magnified Eyedropper Loupe (offset upward for Apple Pencil / finger clarity on iPad) */
 .eyedropper-loupe {
   position: absolute;

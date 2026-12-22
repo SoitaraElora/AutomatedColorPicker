@@ -1,4 +1,7 @@
 import {
+  Check,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Maximize2,
@@ -19,12 +22,17 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  countLayersUsingPartColor,
+  type PinColorAdjustmentInput,
+} from '../../core/color/adjustColorSync.ts';
 import { getContrastInk } from '../../core/color/oklab.ts';
 import { samplePixelPatch } from '../../core/color/sampler.ts';
 import {
   CATEGORY_METADATA,
   type ColorCardImage,
   type ColorPart,
+  type GradientMapConfig,
   type IgnoredRegion,
   type LayerSemanticTag,
   type MissingColorCluster,
@@ -45,11 +53,15 @@ interface ColorCardPanelProps {
   readonly ignoredRegions: readonly IgnoredRegion[];
   readonly psdLayers: readonly PsdLayerNode[];
   readonly layerTags: Record<string, LayerSemanticTag>;
+  readonly gradientMaps: Record<string, GradientMapConfig>;
   readonly selectedPartId: string | null;
   readonly highlightedMissingId: string | null;
   readonly eyedropperIntent: EyedropperIntent;
+  readonly collapsed: boolean;
+  readonly onToggleCollapsed: () => void;
   readonly onSetEyedropperIntent: (intent: EyedropperIntent) => void;
   readonly onSelectPart: (partId: string) => void;
+  readonly onCommitPinColorAdjustment: (adjustment: PinColorAdjustmentInput) => void;
   readonly onPromoteMissingToPart?: (cluster: MissingColorCluster) => void;
   readonly onSampleComplete: (
     point: NormalizedPoint,
@@ -72,12 +84,29 @@ interface ResolvedColorMarker {
   readonly key: string;
   readonly partId: string;
   readonly partIndex: number;
+  readonly colorIndex: number;
   readonly label: string;
   readonly roleText: string | null;
   readonly targetLayerText: string | null;
   readonly hex: string;
   readonly point: NormalizedPoint;
 }
+
+interface PendingPinAdjustment {
+  readonly partId: string;
+  readonly partIndex: number;
+  readonly partLabel: string;
+  readonly colorIndex: number;
+  readonly originalPoint: NormalizedPoint;
+  readonly originalHex: string;
+  readonly nextPoint: NormalizedPoint;
+  readonly nextHex: string;
+  readonly nextRgb: { readonly r: number; readonly g: number; readonly b: number };
+  readonly nextLightness: number;
+  readonly isDragging: boolean;
+}
+
+const LONG_PRESS_MS = 280;
 
 function resolveMappedLayerText(
   part: ColorPart,
@@ -99,8 +128,8 @@ function resolveMappedLayerText(
 
 /**
  * Expands each recognized ColorPart into 1 or more spatially distinct color markers
- * so multi-circle swatch parts (e.g. `头发 + 阴影 + 阴影2` or `衣服1` base+shadow)
- * display a clear label on EVERY sampled color spot in fullscreen view.
+ * (keeping each marker's exact `colorIndex` in `part.colors`) so multi-circle swatch parts
+ * display a clear, long-press-draggable label on EVERY sampled color spot in fullscreen view.
  */
 function buildColorMarkers(
   parts: readonly ColorPart[],
@@ -116,28 +145,36 @@ function buildColorMarkers(
       mappedText && mappedText !== part.label ? mappedText : null;
 
     const distinctPoints: Array<{
+      readonly colorIndex: number;
       readonly point: NormalizedPoint;
       readonly hex: string;
       readonly lightness: number;
     }> = [];
 
-    for (const c of part.colors) {
-      if (!c.point) continue;
+    part.colors.forEach((c, colorIndex) => {
+      if (!c.point) return;
       const tooClose = distinctPoints.some(
         (existing) =>
           Math.hypot(existing.point.x - c.point!.x, existing.point.y - c.point!.y) < 0.036,
       );
       if (!tooClose) {
-        distinctPoints.push({ point: c.point, hex: c.hex, lightness: c.lightness });
+        distinctPoints.push({
+          colorIndex,
+          point: c.point,
+          hex: c.hex,
+          lightness: c.lightness,
+        });
       }
-    }
+    });
 
     if (distinctPoints.length === 0) {
-      const mainHex = part.colors[Math.floor(part.colors.length / 2)]?.hex ?? '#888888';
+      const midIdx = Math.floor(part.colors.length / 2);
+      const mainHex = part.colors[midIdx]?.hex ?? '#888888';
       markers.push({
         key: `${part.id}_anchor`,
         partId: part.id,
         partIndex,
+        colorIndex: midIdx,
         label: part.label,
         roleText: null,
         targetLayerText,
@@ -150,9 +187,10 @@ function buildColorMarkers(
     if (distinctPoints.length === 1) {
       const only = distinctPoints[0];
       markers.push({
-        key: `${part.id}_0`,
+        key: `${part.id}_c${only.colorIndex}`,
         partId: part.id,
         partIndex,
+        colorIndex: only.colorIndex,
         label: part.label,
         roleText: null,
         targetLayerText,
@@ -176,9 +214,10 @@ function buildColorMarkers(
               ? '亮部'
               : '主色';
       markers.push({
-        key: `${part.id}_${cIdx}`,
+        key: `${part.id}_c${item.colorIndex}`,
         partId: part.id,
         partIndex,
+        colorIndex: item.colorIndex,
         label: part.label,
         roleText,
         targetLayerText: cIdx === Math.floor(sorted.length / 2) ? targetLayerText : null,
@@ -198,11 +237,15 @@ export function ColorCardPanel({
   ignoredRegions,
   psdLayers,
   layerTags,
+  gradientMaps,
   selectedPartId,
   highlightedMissingId,
   eyedropperIntent,
+  collapsed,
+  onToggleCollapsed,
   onSetEyedropperIntent,
   onSelectPart,
+  onCommitPinColorAdjustment,
   onPromoteMissingToPart,
   onSampleComplete,
   onImportCardFile,
@@ -212,6 +255,7 @@ export function ColorCardPanel({
   const [showLabels, setShowLabels] = useState(true);
   const [showWaste, setShowWaste] = useState(true);
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
+  const [pendingAdjust, setPendingAdjust] = useState<PendingPinAdjustment | null>(null);
 
   // Fullscreen zoom/pan viewport state
   const [fsZoom, setFsZoom] = useState(1);
@@ -236,26 +280,65 @@ export function ColorCardPanel({
     panY: number;
   } | null>(null);
 
+  // Active long-press drag cleanup & click-suppression refs
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
+  const suppressNextClickRef = useRef(false);
+
   const isPicking = eyedropperIntent.mode !== 'idle';
   const markers = buildColorMarkers(parts, psdLayers, layerTags);
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
 
+  const affectedLayerCount = pendingAdjust
+    ? countLayersUsingPartColor(gradientMaps, pendingAdjust.partId, pendingAdjust.originalHex)
+    : 0;
+
+  const cancelPendingAdjust = () => {
+    activeGestureCleanupRef.current?.();
+    activeGestureCleanupRef.current = null;
+    setLoupe(null);
+    setPendingAdjust(null);
+  };
+
+  const confirmPendingAdjust = () => {
+    if (!pendingAdjust) return;
+    const adj = pendingAdjust;
+    setPendingAdjust(null);
+    setLoupe(null);
+    onCommitPinColorAdjustment({
+      partId: adj.partId,
+      colorIndex: adj.colorIndex,
+      oldHex: adj.originalHex,
+      nextPoint: adj.nextPoint,
+      nextHex: adj.nextHex,
+      nextRgb: adj.nextRgb,
+      nextLightness: adj.nextLightness,
+    });
+  };
+
   const openFullscreen = () => {
     if (!card) return;
-    setLoupe(null);
+    cancelPendingAdjust();
     setFsZoom(1);
     setFsPan({ x: 0, y: 0 });
     setFullscreenOpen(true);
   };
 
   const closeFullscreen = () => {
-    setLoupe(null);
+    cancelPendingAdjust();
     setIsDraggingPan(false);
     pointersRef.current.clear();
     panStartRef.current = null;
     pinchStartRef.current = null;
     setFullscreenOpen(false);
   };
+
+  // Clean up any active long-press window listeners on unmount
+  useEffect(() => {
+    return () => {
+      activeGestureCleanupRef.current?.();
+      activeGestureCleanupRef.current = null;
+    };
+  }, []);
 
   // Draw crisp zoomed pixels inside the magnified eyedropper loupe
   useEffect(() => {
@@ -287,12 +370,17 @@ export function ColorCardPanel({
     ctx.putImageData(out, 0, 0);
   }, [loupe, card, fullscreenOpen]);
 
-  // Escape key closes eyedropper first, then fullscreen lightbox
+  // Escape key closes pending adjust / eyedropper first, then fullscreen lightbox
   useEffect(() => {
     if (!fullscreenOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (isPicking) {
+        if (pendingAdjust) {
+          activeGestureCleanupRef.current?.();
+          activeGestureCleanupRef.current = null;
+          setLoupe(null);
+          setPendingAdjust(null);
+        } else if (isPicking) {
           onSetEyedropperIntent({ mode: 'idle' });
         } else {
           setLoupe(null);
@@ -302,7 +390,7 @@ export function ColorCardPanel({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fullscreenOpen, isPicking, onSetEyedropperIntent]);
+  }, [fullscreenOpen, isPicking, pendingAdjust, onSetEyedropperIntent]);
 
   // Non-passive mouse wheel zoom on fullscreen viewport
   useEffect(() => {
@@ -318,8 +406,9 @@ export function ColorCardPanel({
     return () => vp.removeEventListener('wheel', onWheel);
   }, [fullscreenOpen]);
 
-  const computePointFromEvent = (
-    e: ReactPointerEvent<HTMLDivElement>,
+  const sampleClientCoord = (
+    clientX: number,
+    clientY: number,
     imageFrameEl: HTMLDivElement | null,
     loupeHostEl: HTMLDivElement | null,
   ) => {
@@ -327,8 +416,8 @@ export function ColorCardPanel({
     const imgRect = imageFrameEl.getBoundingClientRect();
     const hostRect = loupeHostEl.getBoundingClientRect();
     if (imgRect.width <= 0 || imgRect.height <= 0) return null;
-    const clampedX = Math.max(imgRect.left, Math.min(imgRect.right, e.clientX));
-    const clampedY = Math.max(imgRect.top, Math.min(imgRect.bottom, e.clientY));
+    const clampedX = Math.max(imgRect.left, Math.min(imgRect.right, clientX));
+    const clampedY = Math.max(imgRect.top, Math.min(imgRect.bottom, clientY));
     const nx = (clampedX - imgRect.left) / imgRect.width;
     const ny = (clampedY - imgRect.top) / imgRect.height;
     const localX = clampedX - hostRect.left;
@@ -337,11 +426,147 @@ export function ColorCardPanel({
     return { localX, localY, nx, ny, sample };
   };
 
+  /**
+   * Long-press (280ms) on any color pin activates live pixel-loupe dragging to reposition
+   * that color circle and pick a new color. On release, parks the preview and waits for
+   * the user to click 「确定应用」 (or drag again to fine-tune, or 「取消」).
+   */
+  const startPinLongPress = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    target: {
+      readonly partId: string;
+      readonly partIndex: number;
+      readonly partLabel: string;
+      readonly colorIndex: number;
+      readonly originalPoint: NormalizedPoint;
+      readonly originalHex: string;
+    },
+    inFullscreen: boolean,
+  ) => {
+    if (!card || isPicking) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    e.stopPropagation();
+    activeGestureCleanupRef.current?.();
+    activeGestureCleanupRef.current = null;
+
+    const imageFrameEl = inFullscreen ? fsFrameRef.current : frameRef.current;
+    const loupeHostEl = inFullscreen ? fsViewportRef.current : frameRef.current;
+    if (!imageFrameEl || !loupeHostEl) return;
+
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let latestX = startX;
+    let latestY = startY;
+    let activated = false;
+
+    // If this exact pin already has an unconfirmed adjustment, allow immediate fine-tune dragging!
+    const isRefiningSamePin =
+      pendingAdjust !== null &&
+      pendingAdjust.partId === target.partId &&
+      pendingAdjust.colorIndex === target.colorIndex;
+    const baselineOriginalHex = isRefiningSamePin
+      ? pendingAdjust.originalHex
+      : target.originalHex;
+    const baselineOriginalPoint = isRefiningSamePin
+      ? pendingAdjust.originalPoint
+      : target.originalPoint;
+
+    const updateLiveSample = (cx: number, cy: number) => {
+      const info = sampleClientCoord(cx, cy, imageFrameEl, loupeHostEl);
+      if (!info) return;
+      setLoupe({
+        localX: info.localX,
+        localY: info.localY,
+        nx: info.nx,
+        ny: info.ny,
+        hex: info.sample.hex,
+      });
+      setPendingAdjust({
+        partId: target.partId,
+        partIndex: target.partIndex,
+        partLabel: target.partLabel,
+        colorIndex: target.colorIndex,
+        originalPoint: baselineOriginalPoint,
+        originalHex: baselineOriginalHex,
+        nextPoint: { x: info.nx, y: info.ny },
+        nextHex: info.sample.hex,
+        nextRgb: info.sample.rgb,
+        nextLightness: info.sample.lightness,
+        isDragging: true,
+      });
+    };
+
+    const activateDrag = () => {
+      if (activated) return;
+      activated = true;
+      suppressNextClickRef.current = true;
+      onSelectPart(target.partId);
+      updateLiveSample(latestX, latestY);
+    };
+
+    let timerId: number | null = null;
+    if (isRefiningSamePin) {
+      activateDrag();
+    } else {
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        activateDrag();
+      }, LONG_PRESS_MS);
+    }
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      if (activeGestureCleanupRef.current === cleanup) {
+        activeGestureCleanupRef.current = null;
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      latestX = ev.clientX;
+      latestY = ev.clientY;
+      if (!activated) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 8) {
+          cleanup();
+        }
+        return;
+      }
+      ev.preventDefault();
+      updateLiveSample(ev.clientX, ev.clientY);
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (activated) {
+        setLoupe(null);
+        setPendingAdjust((cur) => (cur ? { ...cur, isDragging: false } : null));
+        // Clear click suppression right after the browser dispatches the synthetic click
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 60);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    activeGestureCleanupRef.current = cleanup;
+  };
+
   // Sidebar compact card eyedropper pointer handlers
   const handleCompactPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
+    const info = sampleClientCoord(e.clientX, e.clientY, frameRef.current, frameRef.current);
     if (!info) return;
     setLoupe({
       localX: info.localX,
@@ -355,7 +580,7 @@ export function ColorCardPanel({
   const handleCompactPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
     if (e.buttons === 0 && e.pointerType === 'mouse' && !loupe) return;
-    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
+    const info = sampleClientCoord(e.clientX, e.clientY, frameRef.current, frameRef.current);
     if (!info) return;
     setLoupe({
       localX: info.localX,
@@ -368,7 +593,7 @@ export function ColorCardPanel({
 
   const handleCompactPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isPicking || !card) return;
-    const info = computePointFromEvent(e, frameRef.current, frameRef.current);
+    const info = sampleClientCoord(e.clientX, e.clientY, frameRef.current, frameRef.current);
     setLoupe(null);
     if (!info) return;
     onSampleComplete(
@@ -379,13 +604,13 @@ export function ColorCardPanel({
     );
   };
 
-  // Fullscreen viewport pointer handlers (supports both eyedropper + 1-finger/mouse pan + 2-finger pinch zoom)
+  // Fullscreen viewport pointer handlers (eyedropper + 1-finger/mouse pan + 2-finger pinch zoom)
   const handleFsPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!card) return;
 
     if (isPicking) {
       e.currentTarget.setPointerCapture(e.pointerId);
-      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      const info = sampleClientCoord(e.clientX, e.clientY, fsFrameRef.current, fsViewportRef.current);
       if (!info) return;
       setLoupe({
         localX: info.localX,
@@ -397,7 +622,7 @@ export function ColorCardPanel({
       return;
     }
 
-    // Do not start panning when clicking an interactive marker button
+    // Do not start panning when pressing an interactive pin/button
     if ((e.target as HTMLElement).closest('button')) return;
 
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -433,7 +658,7 @@ export function ColorCardPanel({
 
     if (isPicking) {
       if (e.buttons === 0 && e.pointerType === 'mouse' && !loupe) return;
-      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      const info = sampleClientCoord(e.clientX, e.clientY, fsFrameRef.current, fsViewportRef.current);
       if (!info) return;
       setLoupe({
         localX: info.localX,
@@ -454,7 +679,10 @@ export function ColorCardPanel({
       const midX = (pts[0].x + pts[1].x) / 2;
       const midY = (pts[0].y + pts[1].y) / 2;
       const nextZoom = Number(
-        Math.max(0.5, Math.min(5, pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist))).toFixed(2),
+        Math.max(
+          0.5,
+          Math.min(5, pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist)),
+        ).toFixed(2),
       );
       setFsZoom(nextZoom);
       setFsPan({
@@ -471,7 +699,7 @@ export function ColorCardPanel({
 
   const handleFsPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (isPicking && card) {
-      const info = computePointFromEvent(e, fsFrameRef.current, fsViewportRef.current);
+      const info = sampleClientCoord(e.clientX, e.clientY, fsFrameRef.current, fsViewportRef.current);
       setLoupe(null);
       if (!info) return;
       onSampleComplete(
@@ -499,6 +727,59 @@ export function ColorCardPanel({
       : eyedropperIntent.mode === 'add-to-part'
         ? `补采模式：点选色卡添加颜色到「${eyedropperIntent.label}」`
         : '新建部位模式：按住色卡取色，松手新增部位';
+
+  const renderAdjustConfirmBar = (floating: boolean) => {
+    if (!pendingAdjust || pendingAdjust.isDragging) return null;
+    return (
+      <div className={`card-adjust-bar ${floating ? 'floating' : ''}`}>
+        <div className="card-adjust-compare">
+          <strong style={{ fontSize: 12 }}>
+            微调「{pendingAdjust.partLabel}」：
+          </strong>
+          <span className="card-adjust-chip">
+            <span
+              className="swatch-dot"
+              style={{ backgroundColor: pendingAdjust.originalHex, width: 12, height: 12 }}
+            />
+            <span>{pendingAdjust.originalHex}</span>
+          </span>
+          <span style={{ color: 'var(--ink-muted)' }}>→</span>
+          <span className="card-adjust-chip" style={{ borderColor: 'var(--warn)' }}>
+            <span
+              className="swatch-dot"
+              style={{ backgroundColor: pendingAdjust.nextHex, width: 12, height: 12 }}
+            />
+            <span>{pendingAdjust.nextHex}</span>
+          </span>
+          {affectedLayerCount > 0 && (
+            <span className="layer-tag-pill role-paint">
+              将同步更新 {affectedLayerCount} 个已用图层
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            id="btn-cancel-pin-adjust"
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={cancelPendingAdjust}
+          >
+            <X size={12} />
+            <span>取消</span>
+          </button>
+          <button
+            id="btn-confirm-pin-adjust"
+            type="button"
+            className="btn btn-sm btn-accent"
+            onClick={confirmPendingAdjust}
+          >
+            <Check size={12} />
+            <span>确定应用</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const fullscreenModal =
     fullscreenOpen && card && typeof document !== 'undefined'
@@ -612,13 +893,14 @@ export function ColorCardPanel({
                   id="btn-fs-eyedropper"
                   type="button"
                   className={`btn btn-sm ${eyedropperIntent.mode === 'create-part' ? 'btn-accent' : 'btn-surface'}`}
-                  onClick={() =>
+                  onClick={() => {
+                    cancelPendingAdjust();
                     onSetEyedropperIntent(
                       eyedropperIntent.mode === 'create-part'
                         ? { mode: 'idle' }
                         : { mode: 'create-part' },
-                    )
-                  }
+                    );
+                  }}
                   title="在全屏放大状态下用吸管新建自定义部位"
                 >
                   <Pipette size={12} />
@@ -690,33 +972,54 @@ export function ColorCardPanel({
                       title={`已屏蔽废色区域：${ig.reason}`}
                     >
                       <span className="card-waste-tag">
-                        已屏蔽 · {ig.reason || (ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色')}
+                        已屏蔽 ·{' '}
+                        {ig.reason ||
+                          (ig.kind === 'text' ? '字样' : ig.kind === 'border' ? '边框' : '废色')}
                       </span>
                     </div>
                   ))}
 
-                {/* Fullscreen Labeled Color Markers */}
+                {/* Fullscreen Long-Press-Draggable Labeled Color Markers */}
                 {showPins &&
                   !isPicking &&
                   markers.map((m) => {
+                    const isAdjustingThis =
+                      pendingAdjust !== null &&
+                      pendingAdjust.partId === m.partId &&
+                      pendingAdjust.colorIndex === m.colorIndex;
+                    const displayPoint = isAdjustingThis ? pendingAdjust.nextPoint : m.point;
+                    const displayHex = isAdjustingThis ? pendingAdjust.nextHex : m.hex;
                     const isSel = m.partId === selectedPartId;
+
+                    const pinTarget = {
+                      partId: m.partId,
+                      partIndex: m.partIndex,
+                      partLabel: m.label,
+                      colorIndex: m.colorIndex,
+                      originalPoint: m.point,
+                      originalHex: m.hex,
+                    };
+
                     if (!showLabels) {
                       return (
                         <button
                           key={m.key}
                           type="button"
-                          className={`card-pin ${isSel ? 'selected' : ''}`}
+                          className={`card-pin ${isSel ? 'selected' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
                           style={{
-                            left: `${m.point.x * 100}%`,
-                            top: `${m.point.y * 100}%`,
-                            backgroundColor: m.hex,
-                            color: getContrastInk(m.hex),
+                            left: `${displayPoint.x * 100}%`,
+                            top: `${displayPoint.y * 100}%`,
+                            backgroundColor: displayHex,
+                            color: getContrastInk(displayHex),
                           }}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (suppressNextClickRef.current) return;
                             onSelectPart(m.partId);
                           }}
-                          title={`${m.partIndex}. ${m.label}${m.roleText ? ` · ${m.roleText}` : ''} (${m.hex})`}
+                          title={`${m.partIndex}. ${m.label}${m.roleText ? ` · ${m.roleText}` : ''} (${displayHex}) — 长按拖动调整取色`}
                         >
                           {m.partIndex}
                         </button>
@@ -727,22 +1030,25 @@ export function ColorCardPanel({
                       <button
                         key={m.key}
                         type="button"
-                        className={`card-label-pin ${isSel ? 'selected' : ''} ${m.point.x > 0.72 ? 'flip-left' : ''}`}
+                        className={`card-label-pin ${isSel ? 'selected' : ''} ${displayPoint.x > 0.72 ? 'flip-left' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
                         style={{
-                          left: `${m.point.x * 100}%`,
-                          top: `${m.point.y * 100}%`,
+                          left: `${displayPoint.x * 100}%`,
+                          top: `${displayPoint.y * 100}%`,
                         }}
+                        onContextMenu={(e) => e.preventDefault()}
+                        onPointerDown={(e) => startPinLongPress(e, pinTarget, true)}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (suppressNextClickRef.current) return;
                           onSelectPart(m.partId);
                         }}
-                        title={`${m.partIndex}. ${m.label}${m.roleText ? `（${m.roleText}）` : ''} · ${m.hex}${m.targetLayerText ? ` → PSD 图层：${m.targetLayerText}` : ''}`}
+                        title={`${m.partIndex}. ${m.label}${m.roleText ? `（${m.roleText}）` : ''} · ${displayHex}（长按拖动圆圈调整颜色）`}
                       >
                         <span
                           className="card-label-pin-dot"
                           style={{
-                            backgroundColor: m.hex,
-                            color: getContrastInk(m.hex),
+                            backgroundColor: displayHex,
+                            color: getContrastInk(displayHex),
                           }}
                         >
                           {m.partIndex}
@@ -810,9 +1116,34 @@ export function ColorCardPanel({
               )}
             </div>
 
-            {/* Fullscreen Bottom Quick Inspector Bar */}
+            {/* Fullscreen Bottom Quick Inspector Bar OR Pending Pin Confirmation Bar */}
             <footer className="card-fs-footer">
-              {selectedPart ? (
+              {pendingAdjust && !pendingAdjust.isDragging ? (
+                <div style={{ width: '100%' }}>{renderAdjustConfirmBar(false)}</div>
+              ) : pendingAdjust && pendingAdjust.isDragging ? (
+                <div className="card-fs-inspector-main">
+                  <span className="layer-tag-pill role-untagged">正在拖动取色</span>
+                  <strong style={{ fontSize: 13 }}>{pendingAdjust.partLabel}</strong>
+                  <span className="card-adjust-chip">
+                    <span
+                      className="swatch-dot"
+                      style={{ backgroundColor: pendingAdjust.originalHex, width: 12, height: 12 }}
+                    />
+                    <span>{pendingAdjust.originalHex}</span>
+                  </span>
+                  <span style={{ color: 'var(--ink-muted)' }}>→</span>
+                  <span className="card-adjust-chip" style={{ borderColor: 'var(--warn)' }}>
+                    <span
+                      className="swatch-dot"
+                      style={{ backgroundColor: pendingAdjust.nextHex, width: 12, height: 12 }}
+                    />
+                    <span>{pendingAdjust.nextHex}</span>
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                    松手后点击「确定应用」生效
+                  </span>
+                </div>
+              ) : selectedPart ? (
                 <>
                   <div className="card-fs-inspector-main">
                     <span
@@ -849,22 +1180,21 @@ export function ColorCardPanel({
                         </span>
                       ))}
                     </div>
-                    {selectedPart.notes && (
-                      <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
-                        备注：{selectedPart.notes}
-                      </span>
-                    )}
+                    <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                      长按任意标点拖动可微调取色
+                    </span>
                   </div>
                   <button
                     type="button"
                     className="btn btn-sm btn-accent"
-                    onClick={() =>
+                    onClick={() => {
+                      cancelPendingAdjust();
                       onSetEyedropperIntent({
                         mode: 'add-to-part',
                         partId: selectedPart.id,
                         label: selectedPart.label,
-                      })
-                    }
+                      });
+                    }}
                     title="在当前放大视图中为该部位补采一个颜色"
                   >
                     <Plus size={12} />
@@ -873,7 +1203,7 @@ export function ColorCardPanel({
                 </>
               ) : (
                 <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                  滚轮或双指缩放（50%–500%），拖动平移；点击任意色卡标签可查看该颜色已选作的部位与绑定图层。
+                  长按任意色卡标点拖动即可微调颜色 · 滚轮/双指缩放（50%–500%），拖动平移。
                 </span>
               )}
             </footer>
@@ -881,6 +1211,27 @@ export function ColorCardPanel({
           document.body,
         )
       : null;
+
+  // Fully collapsed state: single clean expand button leaving maximum space for PalettePanel!
+  if (collapsed && !fullscreenOpen) {
+    return (
+      <>
+        <div className="card-collapsed-bar">
+          <button
+            id="btn-card-expand"
+            type="button"
+            className="card-expand-btn"
+            onClick={onToggleCollapsed}
+            title="展开色卡参考图"
+          >
+            <ChevronDown size={13} />
+            <span>展开色卡参考图</span>
+          </button>
+        </div>
+        {fullscreenModal}
+      </>
+    );
+  }
 
   return (
     <>
@@ -899,29 +1250,42 @@ export function ColorCardPanel({
             type="button"
             className={`btn btn-sm btn-ghost ${eyedropperIntent.mode === 'create-part' ? 'btn-active' : ''}`}
             disabled={!card}
-            onClick={() =>
+            onClick={() => {
+              cancelPendingAdjust();
               onSetEyedropperIntent(
                 eyedropperIntent.mode === 'create-part'
                   ? { mode: 'idle' }
                   : { mode: 'create-part' },
-              )
-            }
+              );
+            }}
             title="吸管点选色卡新建自定义部位（支持 Apple Pencil / 手指拖动放大镜）"
           >
-            <Pipette size={13} />
-            <span>吸色新建</span>
+            <Pipette size={12} />
+            <span>吸色</span>
           </button>
           <button
             id="btn-card-fullscreen"
             type="button"
             className="btn btn-sm btn-surface"
-            style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+            style={{ height: 24, padding: '0 7px', fontSize: 11 }}
             disabled={!card}
             onClick={openFullscreen}
-            title="全屏放大色卡，支持滚轮/双指缩放并在标点上直接显示用途标签"
+            title="全屏放大色卡，支持缩放、标点用途标签与长按拖动调色"
           >
             <Maximize2 size={12} />
             <span>全屏</span>
+          </button>
+          <button
+            id="btn-card-collapse"
+            type="button"
+            className="btn btn-icon-sm btn-ghost"
+            onClick={() => {
+              cancelPendingAdjust();
+              onToggleCollapsed();
+            }}
+            title="完全收起色卡，留出空间给下方调色盘"
+          >
+            <ChevronUp size={14} />
           </button>
         </div>
       </div>
@@ -979,18 +1343,20 @@ export function ColorCardPanel({
               </div>
             )}
 
+            {!fullscreenOpen && renderAdjustConfirmBar(true)}
+
             <div
               ref={frameRef}
               className="card-image-frame"
               style={{ cursor: isPicking ? 'crosshair' : 'zoom-in' }}
               onDoubleClick={() => {
-                if (!isPicking) openFullscreen();
+                if (!isPicking && !pendingAdjust) openFullscreen();
               }}
               onPointerDown={handleCompactPointerDown}
               onPointerMove={handleCompactPointerMove}
               onPointerUp={handleCompactPointerUp}
               onPointerCancel={() => setLoupe(null)}
-              title={isPicking ? undefined : '双击全屏放大查看色卡与用途标签'}
+              title={isPicking ? undefined : '双击全屏放大查看色卡 · 长按数字圆点拖动可调色'}
             >
               <img src={card.objectUrl} alt="色卡参考例图" draggable={false} />
 
@@ -1014,28 +1380,50 @@ export function ColorCardPanel({
                   </div>
                 ))}
 
-              {/* Compact Numbered Pins (selected pin displays inline part caption) */}
+              {/* Compact Numbered Pins (supports long-press drag adjustment!) */}
               {showPins &&
                 !isPicking &&
                 parts.map((part, idx) => {
-                  const mainHex = part.colors[Math.floor(part.colors.length / 2)]?.hex ?? '#888888';
+                  const midIdx = Math.floor(part.colors.length / 2);
+                  const mainHex = part.colors[midIdx]?.hex ?? '#888888';
+                  const isAdjustingThis =
+                    pendingAdjust !== null && pendingAdjust.partId === part.id;
+                  const displayPoint = isAdjustingThis ? pendingAdjust.nextPoint : part.anchor;
+                  const displayHex = isAdjustingThis ? pendingAdjust.nextHex : mainHex;
                   const isSel = part.id === selectedPartId;
+
                   return (
                     <button
                       key={part.id}
                       type="button"
-                      className={`card-pin ${isSel ? 'selected' : ''}`}
+                      className={`card-pin ${isSel ? 'selected' : ''} ${isAdjustingThis ? 'adjusting' : ''}`}
                       style={{
-                        left: `${part.anchor.x * 100}%`,
-                        top: `${part.anchor.y * 100}%`,
-                        backgroundColor: mainHex,
-                        color: getContrastInk(mainHex),
+                        left: `${displayPoint.x * 100}%`,
+                        top: `${displayPoint.y * 100}%`,
+                        backgroundColor: displayHex,
+                        color: getContrastInk(displayHex),
                       }}
+                      onContextMenu={(e) => e.preventDefault()}
+                      onPointerDown={(e) =>
+                        startPinLongPress(
+                          e,
+                          {
+                            partId: part.id,
+                            partIndex: idx + 1,
+                            partLabel: part.label,
+                            colorIndex: midIdx,
+                            originalPoint: part.anchor,
+                            originalHex: mainHex,
+                          },
+                          false,
+                        )
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (suppressNextClickRef.current) return;
                         onSelectPart(part.id);
                       }}
-                      title={`${idx + 1}. ${part.label} (${mainHex})`}
+                      title={`${idx + 1}. ${part.label} (${displayHex}) — 长按拖动圆圈调整颜色`}
                     >
                       <span>{idx + 1}</span>
                       {isSel && <span className="card-pin-mini-caption">{part.label}</span>}
